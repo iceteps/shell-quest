@@ -3,14 +3,15 @@
 DevOps Experts — terminal quiz game.
 
 A fast, fun self-test across the whole course (Linux, Docker, Git, K8s, Helm,
-Ansible, Terraform, RabbitMQ, GitOps, foundations). Pure standard library.
+Ansible, Terraform, message queues, GitOps, AWS, monitoring,
+deployment strategies, foundations). Pure standard library.
 
 Run:
     python quiz.py                # 12 random questions from all topics
     python quiz.py --all          # every question
     python quiz.py --topic linux  # only one topic (linux/docker/git/k8s/helm/
-                                  # ansible/terraform/rabbitmq/gitops/capstone/
-                                  # foundations)
+                                  # ansible/terraform/rabbitmq/gitops/aws/
+                                  # monitoring/strategies/capstone/foundations)
     python quiz.py -n 20          # choose how many questions
 """
 import argparse
@@ -384,14 +385,202 @@ QUESTIONS = [
      "options": ["Port 6443 isn't open on the master at all", "k3s refuses public addresses",
                  "The token is wrong",
                  "Traffic to the public IP leaves via the internet gateway, so the security group's self-referencing rule never matches — join on the PRIVATE IP"], "answer": 3},
+
+    # ---------------- Message queues beyond RabbitMQ (class 13 — Kafka, NATS, choosing) ----------------
+    {"topic": "rabbitmq", "q": "A consumer reads a Kafka record. What happens to that record?",
+     "options": ["It is deleted, like a RabbitMQ message after its ack",
+                 "It stays in the log — reading never deletes; retention (age or size) does",
+                 "It moves to a 'processed' topic", "It is deleted once every consumer group has read it"], "answer": 1},
+    {"topic": "rabbitmq", "q": "In Kafka, what is an offset?",
+     "options": ["A record's numbered position in a partition — each consumer group keeps its own bookmark",
+                 "The delay before a message is delivered", "The size of a partition in bytes", "The broker's ID"], "answer": 0},
+    {"topic": "rabbitmq", "q": "Kafka guarantees message order...",
+     "options": ["Across the whole topic", "Only within a single partition — so key by what must stay in order (customer ID, order ID)",
+                 "Only with one broker", "Never; order is best effort"], "answer": 1},
+    {"topic": "rabbitmq", "q": "Producers send records with key `customer-42`. Which partition do they land in?",
+     "options": ["A random one each time", "Round-robin across all partitions",
+                 "Always the same one — hash(key) % partitions — which is what keeps that customer's events in order",
+                 "Always partition 0"], "answer": 2},
+    {"topic": "rabbitmq", "q": "A topic has 3 partitions and one consumer group runs 5 consumers. How many sit idle?",
+     "options": ["0", "1", "5", "2 — within a group each partition goes to one consumer, so useful consumers max out at the partition count"], "answer": 3},
+    {"topic": "rabbitmq", "q": "Two different consumer groups subscribe to the same Kafka topic. What do they get?",
+     "options": ["The messages are split between the groups", "Each group receives EVERY record — across groups it is pub/sub, inside a group it is a queue",
+                 "Only the first group gets data", "An error — one group per topic"], "answer": 1},
+    {"topic": "rabbitmq", "q": "Consumer lag is...",
+     "options": ["Network latency to the broker", "The age of the oldest record",
+                 "Latest offset minus the group's committed offset — how far behind it is, and the number-one Kafka metric to alert on",
+                 "The time a producer waits for an ack"], "answer": 2},
+    {"topic": "rabbitmq", "q": "Which delivery guarantee means 'never lose a message, but you may see one twice' — so consumers must be idempotent?",
+     "accept": ["at-least-once", "at least once"]},
+    {"topic": "rabbitmq", "q": "Core NATS delivers a message to a subscriber that is offline at publish time. What happens?",
+     "options": ["It is queued until they return", "It is lost — core NATS is at-most-once; JetStream adds persistence and replay",
+                 "It is retried for 24 hours", "The publisher gets an exception"], "answer": 1},
+    {"topic": "rabbitmq", "q": "Pick the best fit: a task queue with flexible routing and priorities.",
+     "options": ["Kafka", "NATS", "RabbitMQ", "A cron job"], "answer": 2},
+    {"topic": "rabbitmq", "q": "Pick the best fit: a high-throughput event stream where new consumers must be able to replay history.",
+     "options": ["Kafka — a retained, replayable log", "Core NATS", "RabbitMQ with auto_ack", "SMTP"], "answer": 0},
+    {"topic": "rabbitmq", "q": "Which queue backlog problem is solved by adding more consumers rather than a bigger server?",
+     "options": ["A slow producer", "A growing backlog — queues give you independent scaling of the consuming side",
+                 "A full disk", "A wrong password"], "answer": 1},
+
+    # ---------------- StatefulSet and HPA (class 5) ----------------
+    {"topic": "k8s", "q": "What does a StatefulSet give its pods that a Deployment does not?",
+     "options": ["Faster scheduling", "Stable names (web-0, web-1), their own persistent volume each, and ordered start and stop",
+                 "Automatic scaling", "Free load balancing"], "answer": 1},
+    {"topic": "k8s", "q": "StatefulSet `web` with 3 replicas: pod `web-1` is deleted. What comes back?",
+     "options": ["A pod with a random suffix", "web-1 again — same name, same DNS identity, re-attached to its own PVC",
+                 "Nothing until you scale", "web-3"], "answer": 1},
+    {"topic": "k8s", "q": "Why does a StatefulSet need a headless Service (`clusterIP: None`)?",
+     "options": ["To hide the pods from the network",
+                 "It gives every pod its own stable DNS record (web-0.web...) instead of one load-balanced virtual IP",
+                 "It is required for HTTPS", "To skip kube-proxy for performance"], "answer": 1},
+    {"topic": "k8s", "q": "In a StatefulSet, `volumeClaimTemplates` is used to...",
+     "options": ["Share one volume between all pods", "Stamp out one PersistentVolumeClaim per pod (data-web-0, data-web-1, ...)",
+                 "Define ConfigMaps", "Resize the node disk"], "answer": 1},
+    {"topic": "k8s", "q": "The HPA reads CPU and memory from which component?",
+     "accept": ["metrics-server", "metrics server"]},
+    {"topic": "k8s", "q": "An HPA targets 60% CPU. 4 pods are averaging 90%. What does it ask for?",
+     "options": ["4 (no change)", "5", "6 — ceil(4 x 90/60), clamped between minReplicas and maxReplicas", "8"], "answer": 2},
+    {"topic": "k8s", "q": "Your HPA shows `<unknown>/70%` for CPU. The most likely cause?",
+     "options": ["The cluster has too many nodes", "No resource `requests` on the containers (or no metrics-server) — utilization is a percentage OF the request",
+                 "maxReplicas is too high", "The Service has no selector"], "answer": 1},
+    {"topic": "k8s", "q": "Type the command that autoscales deployment `api` between 2 and 10 pods at 70% CPU:",
+     "accept": ["kubectl autoscale deployment api --cpu-percent=70 --min=2 --max=10",
+                "kubectl autoscale deployment api --min=2 --max=10 --cpu-percent=70",
+                "kubectl autoscale deployment api --cpu-percent 70 --min 2 --max 10",
+                "kubectl autoscale deployment api --min 2 --max 10 --cpu-percent 70",
+                "kubectl autoscale deploy api --cpu-percent=70 --min=2 --max=10",
+                "kubectl autoscale deployment/api --cpu-percent=70 --min=2 --max=10"]},
+
+    # ---------------- AWS (class 10) ----------------
+    {"topic": "aws", "q": "AWS is organised as...",
+     "options": ["Country > City > Server", "Region > Availability Zone > Data Center", "Account > Cluster > Pod", "VPC > Region > Subnet"], "answer": 1},
+    {"topic": "aws", "q": "IAM user vs IAM role: which is the right identity for an EC2 instance or Lambda that needs S3 access?",
+     "options": ["A user with access keys baked into the code", "The root account",
+                 "A role — temporary credentials, nothing static to leak or rotate", "A group"], "answer": 2},
+    {"topic": "aws", "q": "What does 'least privilege' mean for an IAM policy?",
+     "options": ["Grant AdministratorAccess so nothing breaks", "Allow only the actions on the resources the identity actually needs",
+                 "Give each user the lowest-numbered ID", "Deny everything, including logins"], "answer": 1},
+    {"topic": "aws", "q": "You need a day-to-day login for the course lab. What do the IAM best practices say?",
+     "options": ["Use the root account, it has the most rights", "Create an IAM user, enable MFA, and keep root locked away",
+                 "Share one access key in the team chat", "Use no credentials at all"], "answer": 1},
+    {"topic": "aws", "q": "Which instance type does the free-tier lab launch?",
+     "accept": ["t2.micro"]},
+    {"topic": "aws", "q": "Lab VPC is 10.0.0.0/16. Which CIDR is a valid subnet inside it?",
+     "options": ["10.1.0.0/24", "192.168.1.0/24", "10.0.1.0/24", "10.0.0.0/8"], "answer": 2},
+    {"topic": "aws", "q": "Type the command that lists your EC2 instances with the AWS CLI:",
+     "accept": ["aws ec2 describe-instances"]},
+    {"topic": "aws", "q": "Which service collects metrics (CPU, network, disk) and logs from your AWS resources?",
+     "accept": ["cloudwatch", "cloud watch"]},
+    {"topic": "aws", "q": "S3 stores data as...",
+     "options": ["Blocks on an attached disk", "Objects inside buckets", "Rows in tables", "Files on a shared NFS mount"], "answer": 1},
+    {"topic": "aws", "q": "Lab cleanup: which order avoids 'dependency violation' errors?",
+     "options": ["Delete the VPC first, then everything inside it",
+                 "Terminate instances and empty and remove buckets first, then delete the subnet, then the VPC — children before parents",
+                 "Any order; AWS retries for you", "Just close the browser tab"], "answer": 1},
+    {"topic": "aws", "q": "Free tier does NOT mean free forever. What actually protects your wallet after the lab?",
+     "options": ["Stopping the instance is enough for every resource", "Terminating or deleting what you created and checking Cost Explorer and billing",
+                 "AWS sends no bills to students", "Using a different region"], "answer": 1},
+    {"topic": "aws", "q": "`aws s3 rb s3://my-bucket` fails with BucketNotEmpty. What next?",
+     "options": ["Delete the account", "Empty it first: `aws s3 rm s3://my-bucket --recursive`, then retry rb",
+                 "Wait an hour", "Use --force on ec2"], "answer": 1},
+
+    # ---------------- Monitoring (class 9) ----------------
+    {"topic": "monitoring", "q": "Prometheus collects metrics by...",
+     "options": ["Waiting for apps to push to it", "Pulling: it scrapes each target's /metrics endpoint on an interval",
+                 "Reading container stdout", "Parsing Grafana dashboards"], "answer": 1},
+    {"topic": "monitoring", "q": "Match the tool to its job: which one stores LOGS, indexed by labels like Prometheus metrics?",
+     "options": ["Grafana", "Alertmanager", "Loki", "Node Exporter"], "answer": 2},
+    {"topic": "monitoring", "q": "What is Grafana's role in the stack?",
+     "options": ["It stores the time series", "It scrapes the targets", "It draws dashboards over data sources such as Prometheus and Loki",
+                 "It routes alerts to Slack"], "answer": 2},
+    {"topic": "monitoring", "q": "Prometheus fires an alert. Who decides it goes to Slack versus PagerDuty, groups duplicates and honours silences?",
+     "accept": ["alertmanager", "alert manager"]},
+    {"topic": "monitoring", "q": "Type the idempotent install-or-upgrade command for release `monitoring` from the chart prometheus-community/kube-prometheus-stack in namespace monitoring:",
+     "accept": ["helm upgrade --install monitoring prometheus-community/kube-prometheus-stack -n monitoring",
+                "helm upgrade --install monitoring prometheus-community/kube-prometheus-stack --namespace monitoring",
+                "helm upgrade monitoring prometheus-community/kube-prometheus-stack --install -n monitoring",
+                "helm upgrade monitoring prometheus-community/kube-prometheus-stack --install --namespace monitoring",
+                "helm upgrade -i monitoring prometheus-community/kube-prometheus-stack -n monitoring",
+                "helm upgrade -i monitoring prometheus-community/kube-prometheus-stack --namespace monitoring",
+                "helm upgrade --install -n monitoring monitoring prometheus-community/kube-prometheus-stack"]},
+    {"topic": "monitoring", "q": "An alert rule has `for: 5m`. What does that do?",
+     "options": ["Checks the rule every 5 minutes", "The condition must stay true for 5 minutes before the alert fires — so a one-second spike stays quiet",
+                 "Keeps the alert for 5 minutes after it clears", "Silences the alert for 5 minutes"], "answer": 1},
+    {"topic": "monitoring", "q": "Dev/prod parity for monitoring means...",
+     "options": ["Identical sizes in both", "Same stack and charts, different values.yaml (retention, replicas, limits), kept in Git",
+                 "Monitoring only in prod", "A different tool per environment"], "answer": 1},
+    {"topic": "monitoring", "q": "Your dashboard needs Grafana on localhost:3000. Type the port-forward for service monitoring-grafana in namespace monitoring (3000 to 80):",
+     "accept": ["kubectl port-forward svc/monitoring-grafana -n monitoring 3000:80",
+                "kubectl port-forward -n monitoring svc/monitoring-grafana 3000:80",
+                "kubectl port-forward service/monitoring-grafana -n monitoring 3000:80",
+                "kubectl port-forward -n monitoring service/monitoring-grafana 3000:80",
+                "kubectl port-forward svc/monitoring-grafana 3000:80 -n monitoring",
+                "kubectl port-forward svc/monitoring-grafana 3000:80 --namespace monitoring",
+                "kubectl -n monitoring port-forward svc/monitoring-grafana 3000:80"]},
+
+    # ---------------- Deployment strategies (class 14) ----------------
+    {"topic": "strategies", "q": "replicas: 6, maxSurge: 2, maxUnavailable: 2. During the rolling update, how many pods may exist at most, and how many must be serving at least?",
+     "options": ["6 and 6", "8 and 4", "8 and 6", "4 and 8"], "answer": 1},
+    {"topic": "strategies", "q": "`maxSurge: 1, maxUnavailable: 0` on 4 replicas gives you...",
+     "options": ["A rollout that kills one pod first", "Capacity never drops: one extra v2 pod must be Ready before an old one is removed",
+                 "A rollout that runs in parallel", "Downtime of one pod"], "answer": 1},
+    {"topic": "strategies", "q": "A rolling update of a broken image 'succeeds' with no errors, yet users get 502s. What was missing?",
+     "options": ["A bigger maxSurge", "A readiness probe — without it, Running counts as Ready and traffic reaches a pod that cannot serve",
+                 "A second Service", "An Ingress"], "answer": 1},
+    {"topic": "strategies", "q": "Type the command that rolls deployment my-app back to its previous version:",
+     "accept": ["kubectl rollout undo deployment/my-app", "kubectl rollout undo deployment my-app", "kubectl rollout undo deploy/my-app", "kubectl rollout undo deploy my-app"]},
+    {"topic": "strategies", "q": "Type the command that waits for deployment my-app's rollout to finish:",
+     "accept": ["kubectl rollout status deployment/my-app", "kubectl rollout status deployment my-app", "kubectl rollout status deploy/my-app", "kubectl rollout status deploy my-app"]},
+    {"topic": "strategies", "q": "The Recreate strategy...",
+     "options": ["Starts v2 beside v1, then switches", "Stops ALL v1 pods first, then starts v2 — brief downtime, but v1 and v2 never run together",
+                 "Rolls one pod at a time", "Sends 5% of traffic to v2"], "answer": 1},
+    {"topic": "strategies", "q": "When is Recreate the right pick despite the downtime?",
+     "options": ["When you need zero downtime", "When v1 and v2 cannot coexist, such as an incompatible schema or a single-writer lock",
+                 "When you want a canary", "Never"], "answer": 1},
+    {"topic": "strategies", "q": "Blue/green deployment...",
+     "options": ["Replaces pods one by one", "Runs a full second environment and flips all traffic at once — rollback is flipping back",
+                 "Sends a percentage of users to the new version", "Mirrors traffic without answering"], "answer": 1},
+    {"topic": "strategies", "q": "With blue/green on a plain Service, what actually flips traffic?",
+     "options": ["The Deployment's replica count", "Changing the Service selector (for example version: blue to version: green)",
+                 "Restarting kube-proxy", "A new namespace"], "answer": 1},
+    {"topic": "strategies", "q": "A canary release sends...",
+     "options": ["All traffic to v2, then rolls back on errors", "A small share of traffic to v2 first, widening only while the metrics stay healthy",
+                 "v2 only to internal staff, forever", "A copy of traffic that nobody answers"], "answer": 1},
+    {"topic": "strategies", "q": "A plain Kubernetes Service cannot do a 90/10 split. Why?",
+     "options": ["Services only support UDP", "It balances across all matching pods, so the split follows pod COUNTS (9 v1 + 1 v2 is roughly 90/10, coarse and tied to replicas); precise weights need an ingress, Gateway API or service mesh",
+                 "Services refuse two Deployments", "Weights are only for Jobs"], "answer": 1},
+    {"topic": "strategies", "q": "Canary vs A/B testing: what is the difference?",
+     "options": ["There is none", "Canary splits by percentage to check release safety; A/B routes by user attribute (header, cookie, region) to compare business metrics",
+                 "A/B needs no routing", "Canary is only for databases"], "answer": 1},
+    {"topic": "strategies", "q": "Shadow deployment sends v2...",
+     "options": ["The same users as v1", "A mirrored copy of live traffic whose responses are discarded — real load, zero user impact",
+                 "Only health checks", "Nothing"], "answer": 1},
+
+    # ---------------- CI best practices (class 7) ----------------
+    {"topic": "gitops", "q": "Why should a CI pipeline NOT run `kubectl apply` against the cluster?",
+     "options": ["kubectl can't run on GitHub runners", "CI would need cluster credentials, and the cluster could drift from Git — CI builds and updates Git, a GitOps tool like ArgoCD deploys",
+                 "It is too slow", "apply only works from laptops"], "answer": 1},
+    {"topic": "gitops", "q": "The CI assignment says to tag images with the commit SHA. Why not `latest`?",
+     "options": ["latest is not allowed on Docker Hub", "latest is a moving label: you cannot tell which code runs, rollback has no target, and nodes can cache an old copy",
+                 "SHAs are shorter", "latest is slower to pull"], "answer": 1},
+    {"topic": "gitops", "q": "CI vs CD: which is which?",
+     "options": ["CI deploys, CD tests", "CI builds and tests every change; CD delivers (or deploys) the tested artifact",
+                 "They are the same", "CI is for Docker, CD for Git"], "answer": 1},
+    {"topic": "gitops", "q": "A workflow needs a Docker Hub token. Where does it belong?",
+     "options": ["Hard-coded in ci.yaml", "In the repo's README", "In GitHub Secrets, injected at runtime and masked in logs", "In the Dockerfile"], "answer": 2},
+    {"topic": "gitops", "q": "Workflow files must live under which folder, or GitHub Actions ignores them?",
+     "accept": [".github/workflows"]},
 ]
 
 TOPIC_NAMES = {
     "linux": "🐧 Linux",
     "docker": "🐳 Docker", "git": "🌿 Git", "k8s": "☸️ Kubernetes", "helm": "⎈ Helm",
-    "ansible": "📜 Ansible", "terraform": "🏗️ Terraform", "rabbitmq": "📨 RabbitMQ",
+    "ansible": "📜 Ansible", "terraform": "🏗️ Terraform", "rabbitmq": "📨 Message queues",
     "gitops": "🔁 GitOps/CI-CD", "foundations": "🧭 Foundations",
     "capstone": "🛰️ SkyWatch capstone",
+    "aws": "☁️ AWS", "monitoring": "📈 Monitoring",
+    "strategies": "🚦 Deployment strategies",
 }
 
 
@@ -402,7 +591,7 @@ CMD_HEADS = {
     "docker", "git", "kubectl", "helm", "ansible", "ansible-playbook", "ansible-doc",
     "terraform", "argocd", "rabbitmqctl", "minikube", "find", "ping", "tar", "ls",
     "chmod", "chown", "grep", "ps", "kill", "df", "du", "ip", "crontab", "gzip",
-    "gunzip", "cat", "mkdir", "touch", "cp", "mv", "rm", "which", "systemctl",
+    "gunzip", "cat", "mkdir", "touch", "cp", "mv", "rm", "which", "systemctl", "aws",
 }
 
 
@@ -415,10 +604,77 @@ def is_command_answer(q):
     return _norm(q["accept"][0]).split()[0] in CMD_HEADS
 
 
+_ALIASES = {"deploy": "deployment", "deployments": "deployment",
+            "svc": "service", "services": "service",
+            "po": "pod", "pods": "pod"}
+_RESOURCES = set(_ALIASES) | set(_ALIASES.values())
+_SHELL_META = re.compile(r"[;|&`<>]|\$\(")
+
+
+def command_tokens(text):
+    """A command as comparable tokens: `--k=v` becomes `--k v`, and
+    `deploy/api` becomes `deployment api`, so spelling is not an answer."""
+    out = []
+    for tok in _norm(text).split():
+        if tok.startswith("--") and "=" in tok:
+            out.extend(tok.split("=", 1))
+        elif not tok.startswith("-") and "/" in tok and tok.split("/", 1)[0] in _RESOURCES:
+            out.extend(tok.split("/", 1))
+        else:
+            out.append(tok)
+    return [t if t.startswith("-") else _ALIASES.get(t, t) for t in out]
+
+
+_BOOL_FLAGS = {"-i", "--install", "--create-namespace", "-d", "-a", "-w", "--watch",
+               "-s", "--all", "-r", "-R", "-v"}
+
+
+def _takes_value(toks, k):
+    """Does the flag at toks[k], as the ACCEPTED answer spells it, own the next
+    token? Bundled short flags (`-rf`, `-c4`) and known booleans never do."""
+    t = toks[k]
+    if not t.startswith("-") or t in _BOOL_FLAGS or k + 1 >= len(toks):
+        return False
+    if not t.startswith("--") and len(t) > 2:
+        return False
+    return not toks[k + 1].startswith("-")
+
+
+def _shape(toks, valued):
+    """(positional words in order, flag/value units as a sorted multiset)."""
+    pos, flags, i = [], [], 0
+    while i < len(toks):
+        t = toks[i]
+        if t.startswith("-"):
+            if t in valued and i + 1 < len(toks):
+                flags.append((t, toks[i + 1]))
+                i += 2
+                continue
+            flags.append((t, ""))
+        else:
+            pos.append(t)
+        i += 1
+    return pos, sorted(flags)
+
+
+def same_command(reply, accepted):
+    """The command head and positional words keep their accepted order; each
+    flag stays glued to its value, and those units may come in any order. So
+    `--min 2 --max 10` equals `--max 10 --min 2` but never `--min 10 --max 2`.
+    A reply that is the accepted command plus trailing words still passes."""
+    r, a = command_tokens(reply), command_tokens(accepted)
+    if not a or any(_SHELL_META.search(t) for t in r):
+        return False
+    if r[:len(a)] == a:                     # accepted command + trailing words
+        return True
+    valued = {t for k, t in enumerate(a) if _takes_value(a, k)}
+    return _shape(r, valued) == _shape(a, valued)
+
+
 def grade_text(reply, accept, command):
     """A substring test would pass "no idea, maybe git status?" — and "rm -rf /;
-    git status". Commands must BE the answer (extra flags welcome); concepts may
-    appear as a whole word in a sentence."""
+    git status". Commands must BE the answer (extra flags welcome, flag order
+    is not an answer); concepts may appear as a whole word in a sentence."""
     r = _norm(reply)
     if not r:
         return False
@@ -429,7 +685,9 @@ def grade_text(reply, accept, command):
         if r == a:
             return True
         if command:
-            if r.startswith(a + " "):      # `git status -s` still answers `git status`
+            if _SHELL_META.search(r):          # a command must not smuggle a second one
+                continue
+            if r.startswith(a + " ") or same_command(r, a):
                 return True
         elif re.search(rf"(?<!\w){re.escape(a)}(?!\w)", r):
             return True

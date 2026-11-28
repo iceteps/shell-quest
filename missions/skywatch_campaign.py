@@ -377,8 +377,9 @@ def _helm_repo(world, io, args):
             io.print(c(f"(heads up: the published URL for {name} is {REPO_URLS[name]} — the name "
                        "is only a local alias, but the URL has to be the real one)", "dim"))
         else:
-            io.print(c("(that only wrote ~/.config/helm/repositories.yaml. Nothing is downloaded "
-                       "until `helm repo update` builds the local index.)", "dim"))
+            io.print(c("(that recorded the alias in ~/.config/helm/repositories.yaml and fetched the "
+                       "repo's index. `helm repo update` later refreshes every index to the "
+                       "newest chart versions.)", "dim"))
         return
     if verb == "remove" and len(args) >= 2:
         if args[1] not in repos:

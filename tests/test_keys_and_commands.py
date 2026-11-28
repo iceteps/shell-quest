@@ -222,7 +222,10 @@ check("banner scrolls away", "DEVOPS EXPERTS QUEST  ✦" not in screen, screen[:
 t.send("\x1b[F")                                    # End
 screen = t.read()
 check("End jumps to the bottom", "100%" in screen, screen[-200:])
-check("last mission is visible at the bottom", "30. Eyes on the Sky" in screen, screen[-400:])
+# Derived, not typed: a hard-coded "30. …" went stale the day the map grew.
+from missions import ALL_MISSIONS                    # noqa: E402 — sys.path is set above
+last = f"{len(ALL_MISSIONS)}. {ALL_MISSIONS[-1]['title'][:12]}"
+check("last mission is visible at the bottom", last in screen, screen[-400:])
 
 t.send("\x1b[H")                                    # Home
 screen = t.read()

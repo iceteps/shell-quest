@@ -742,12 +742,12 @@ def lint():
     print(c(f"LINT: {len(ALL_MISSIONS)} missions structurally OK ✔\n", "green"))
 
 
-def lint_quiz():
+def lint_quiz(path=None):
     """The quiz lives in the same repo and ships in the same commits. The one
     thing that can silently rot is grading: every answer the quiz PRINTS as
     accepted must actually be accepted by the grader."""
     import importlib.util
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "quiz", "quiz.py")
+    path = path or os.path.join(os.path.dirname(os.path.abspath(__file__)), "quiz", "quiz.py")
     if not os.path.exists(path):
         return []
     spec = importlib.util.spec_from_file_location("_quiz_lint", path)
@@ -769,6 +769,32 @@ def lint_quiz():
         for a in q["accept"]:
             if not quiz.grade_text(a, q["accept"], cmd):
                 problems.append(f"quiz: grader rejects its own answer {a!r} — {q['q'][:48]}")
+            if cmd:      # the gate: flag/value units may move, values may not
+                toks = quiz.command_tokens(a)
+                valued = {t for k, t in enumerate(toks) if quiz._takes_value(toks, k)}
+                pos, units, k = [], [], 0
+                while k < len(toks):
+                    if toks[k].startswith("-"):
+                        n = 2 if toks[k] in valued and k + 1 < len(toks) else 1
+                        units.append(toks[k:k + n])
+                        k += n
+                    else:
+                        pos.append(toks[k])
+                        k += 1
+                flat = lambda us: [t for u in us for t in u]
+                for variant in (pos + flat(units[::-1]),
+                                pos[:1] + flat(units[1:] + units[:1]) + pos[1:]):
+                    perm = " ".join(variant)
+                    if not quiz.grade_text(perm, q["accept"], cmd):
+                        problems.append(f"quiz: grader rejects flag permutation {perm!r} — {q['q'][:48]}")
+                pairs = [u for u in units if len(u) == 2]
+                if len(pairs) >= 2 and pairs[0][1] != pairs[1][1]:
+                    swapped = [list(u) for u in units]
+                    i0, i1 = (swapped.index(list(pairs[0])), swapped.index(list(pairs[1])))
+                    swapped[i0][1], swapped[i1][1] = pairs[1][1], pairs[0][1]
+                    bad = " ".join(pos[:1] + flat(swapped) + pos[1:])
+                    if quiz.grade_text(bad, q["accept"], cmd):
+                        problems.append(f"quiz: grader accepts swapped flag values {bad!r} — {q['q'][:48]}")
     return problems
 
 
