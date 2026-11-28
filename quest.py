@@ -263,12 +263,20 @@ CATCHUP_ROUTE = [
      "K8s CLI assignment · Core Resources & RBAC · Day-2 Ops & Resilience"),
     ("helm", "Class 06 - Helm",
      "Helm From Scratch (Assignment A) · the advanced 'orbit' chart"),
-    ("gitops", "Class 08 - GitOps and CI-CD", None),
+    ("gitops", "Class 08 - GitOps and CI-CD",
+     "Build a CI Pipeline with GitHub Actions · the ArgoCD + GitOps home assignment"),
+    ("monitoring", "Monitoring and Observability",
+     "the Kubernetes Observability Lab (Prometheus + Grafana + Loki, dev and prod)"),
+    ("aws", "AWS Cloud",
+     "the AWS Free Tier lab: IAM, S3, EC2, VPC, Lambda, CloudWatch — and the cleanup"),
     # Two notes, one topic: class 11 is the theory, class 14 is the dockerized
     # lab that makes it hands-on — read them in that order, play them in that order.
     ("ansible", "Class 11 - Ansible → then Class 14 - Ansible Lab", None),
     ("terraform", "Class 12 - Terraform", None),
-    ("rabbitmq", "Class 13 - RabbitMQ Messaging", None),
+    ("rabbitmq", "Class 13 - RabbitMQ Messaging",
+     "RabbitMQ Producer, Consumer & Queue System"),
+    ("strategies", "Kubernetes Deployment Strategies",
+     "Deployment Strategies: rolling, ramped + probe, recreate, blue/green, canary"),
     ("capstone", "SkyWatch Capstone",
      "the graduation project — build SkyWatch for real, then terraform destroy it"),
 ]
