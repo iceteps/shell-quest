@@ -1041,8 +1041,10 @@ class World:
                 # _norm_deploy rather than here.
                 "deployments": {n: dict(d) for n, d in k.get("deployments", {}).items()},
                 # name -> {ns, deploy, status, image, restarts, labels, ip, ready}
-                "pods": {},
+                "pods": {n: dict(p) for n, p in k.get("pods", {}).items()},
                 "services": {n: dict(s) for n, s in k.get("services", {}).items()},
+                "ctx_ns": k.get("ctx_ns"),      # `kubectl config set-context --current --namespace`
+                "clock": 0,                     # stepwise worlds: one tick per command
                 # objects: plain kinds -> {(name, ns), ...}
                 "objects": {kind: set(map(tuple, v)) for kind, v in k.get("objects", {}).items()},
                 "rbac": {"sa": set(), "roles": {}, "bindings": {}},  # bindings: name -> (role, sa, ns)
@@ -1054,7 +1056,16 @@ class World:
             }
             for dname, d in self.k8s["deployments"].items():
                 _norm_deploy(dname, d)
+            # `manifests`: YAML the cluster was already running when the mission
+            # begins, applied the way `kubectl apply` would — so the objects carry
+            # a real spec, revisions and selectors rather than a hand-built dict.
+            for text in k.get("manifests", []):
+                for doc in _parse_manifests(text):
+                    _ctx_scope(self.k8s, doc)
+                    _k8s_apply_doc(self, doc, _Buffer())
             _reconcile(self)
+            if self.flags.get("k8s_stepwise"):
+                _settle(self)
 
     # -- helpers ------------------------------------------------------------
     def running(self):
@@ -2916,9 +2927,6 @@ K8S_UNSIMULATED = {"StatefulSet", "DaemonSet", "Job", "CronJob"}
 # recommends the first one in its own dim notes. Answering all of them with
 # "not simulated (yet)" was a dead end in exactly the missions they belong to.
 KUBECTL_UNSIMULATED = {
-    "run": "starts ONE bare pod — `kubectl run tmp --rm -it --image=busybox -- sh` is the "
-           "throwaway shell people debug DNS and Services from. Nothing owns it, so deleting it "
-           "keeps it deleted. Here, exec into a pod you already have: kubectl exec -it <pod> -- sh",
     "top": "live CPU and memory per pod or node, read from metrics-server (on minikube: "
            "`minikube addons enable metrics-server` first, or every row says <unknown>). It is "
            "how you find out whether the requests and limits you wrote are the right numbers.",
@@ -2999,7 +3007,7 @@ def image_exists(image):
     """Can this image:tag actually be pulled? Non-numeric tags (alpine, latest,
     bookworm) are names we can't second-guess; a numeric one is checked against
     the repository's real newest release."""
-    repo, tag = _split_tag(image)
+    repo, tag = _split_tag(image.split(" ", 1)[0])   # a template key may trail its args
     ceiling = IMAGE_MAX_TAG.get(repo.rsplit("/", 1)[-1])
     if ceiling is None:
         return True
@@ -3087,6 +3095,45 @@ def _norm_deploy(dname, d):
     return d
 
 
+def _pod_labels(d):
+    """The labels this deployment's pods carry — what a Service selector reads.
+    `app` alone for the deployments missions hand-build; the whole template
+    `labels:` block for one applied from a manifest (blue/green and canary
+    differ from each other in a SECOND label)."""
+    return d.get("podLabels") or {"app": d["app"]}
+
+
+def _selector_text(sel):
+    return ",".join(f"{key}={val}" for key, val in sorted(sel.items()))
+
+
+def _tkey(image, args=()):
+    """A pod TEMPLATE's identity: the image, then its args. `hashicorp/http-echo`
+    is one image behind every version in the class — `-text=v2` is the only thing
+    that makes it a different release, so the args are part of what a new
+    ReplicaSet is named after. With no args it is the bare image, which is why
+    every deployment that predates this still reads the same."""
+    return " ".join([image, *args]) if args else image
+
+
+def _img_args(tkey):
+    """Inverse of `_tkey`: (image, [args...])."""
+    image, _, rest = tkey.partition(" ")
+    return image, rest.split() if rest else []
+
+
+def _listen_port(d, tkey):
+    """The port the app inside a pod really binds. http-echo says so with
+    `-listen=:N` (default 5678), and the class's broken v3 binds :9999 — a pod
+    that RUNS fine and answers on a port nobody asked for."""
+    image, args = _img_args(tkey)
+    for a in args:
+        m = re.fullmatch(r"-listen=[\w.]*:(\d+)", a)
+        if m:
+            return int(m.group(1))
+    return 5678 if image.rsplit("/", 1)[-1].split(":")[0] == "http-echo" else d.get("containerPort")
+
+
 def _pod_template_hash(dname, image):
     """The `pod-template-hash` a ReplicaSet is named after. It hashes the pod
     TEMPLATE, so changing the image really does produce a new ReplicaSet — which
@@ -3126,13 +3173,14 @@ def _max_surge(d):
         return 1
 
 
-def _readiness_ok(d):
+def _readiness_ok(d, tkey=None):
     """A readiness probe aimed at a port nothing listens on never passes: the pod
     RUNS, stays 0/1, and is kept OUT of its Service's endpoints. That is the
     graded debugging challenge's third planted error, as an object instead of a
-    paragraph."""
+    paragraph. `tkey` names the template whose app is being probed — the broken
+    release binds a port the probe was not written for."""
     probe = (d.get("probes") or {}).get("readiness")
-    port = d.get("containerPort")
+    port = _listen_port(d, tkey or d.get("image", ""))
     if not probe or port is None:
         return True                     # nothing declared → nothing to fail
     pport = probe.get("port")
@@ -3157,9 +3205,14 @@ def _spawn_pod(world, dname, d, image, ready_ok):
     k["pods"][pname] = {
         "ns": d["ns"], "deploy": dname, "image": image, "restarts": 0,
         "status": "Running" if ok else "ImagePullBackOff",
-        "ready": bool(ok and ready_ok), "labels": {"app": d["app"]},
+        "ready": bool(ok and ready_ok), "labels": dict(_pod_labels(d)),
         "ip": _alloc_ip(world), "port": d.get("containerPort"),
+        "listen": _listen_port(d, image), "born": k.get("clock", 0),
     }
+    if world.flags.get("k8s_stepwise") and ok:
+        # Stepwise worlds show a pod being born: the image pull and container
+        # start take two ticks, and it is not Ready until the probe says so.
+        k["pods"][pname].update(status="ContainerCreating", ready=False, boot=2)
     return pname
 
 
@@ -3185,6 +3238,9 @@ def _reconcile(world):
     """
     k = world.k8s
     if not k:
+        return
+    if world.flags.get("k8s_stepwise"):
+        _roll_react_all(world)
         return
     for dname, d in k["deployments"].items():
         _norm_deploy(dname, d)
@@ -3216,6 +3272,251 @@ def _reconcile(world):
         del k["pods"][p]
 
 
+# ------------------------------------------------- the rollout controller --
+# `_reconcile` above runs to completion on every command — right for missions
+# about SELF-HEALING, wrong for the ones about HOW a release arrives. A world
+# that sets `flags["k8s_stepwise"]` runs this controller instead: the cluster has
+# a clock, a pod takes ticks to be born, become Ready and (with minReadySeconds)
+# become Available, and a rollout is the Deployment controller's actual
+# arithmetic — scale the new ReplicaSet up within maxSurge, the old one down
+# within maxUnavailable — one step per tick. Every kubectl command is one tick
+# (a few seconds of a human typing), `rollout status` and the user loop wait.
+#
+# Deliberate omissions: a pod template is its image + args (a probe-only or
+# label-only edit changes the live template without minting a ReplicaSet), and
+# the scheduler has no CPU, so a surge pod is never Pending for lack of room.
+TICK = 5                    # seconds of cluster time per tick
+
+
+def _ticks(seconds):
+    return -(-int(seconds or 0) // TICK)
+
+
+def _roll_limits(d):
+    """(maxSurge, maxUnavailable) as pod counts, rounded the way Kubernetes does:
+    percentages round surge UP and unavailable DOWN, and the defaults are 25%."""
+    strat, want = d.get("strategy") or {}, d["replicas"]
+
+    def one(key, up):
+        v = strat.get(key)
+        v = "25%" if v is None else str(v)
+        if v.endswith("%"):
+            part = want * int(v[:-1] or 0) / 100
+            return int(-(-part // 1)) if up else int(part // 1)
+        return int(v) if v.isdigit() else (1 if up else 0)
+    surge, unavail = one("maxSurge", True), one("maxUnavailable", False)
+    if surge == 0 and unavail == 0:
+        unavail = 1                     # Kubernetes' fencepost: a rollout must be able to step
+    return surge, unavail
+
+
+def _live_pods(k, dname):
+    """(name, pod) of a deployment's pods that are not on their way out."""
+    return [(p, pd) for p, pd in sorted(k["pods"].items())
+            if pd.get("deploy") == dname and pd["status"] != "Terminating"]
+
+
+def _available(pd):
+    """Ready AND past minReadySeconds — what the rollout arithmetic counts."""
+    return pd["status"] == "Running" and pd.get("ready") and pd.get("mrs", 0) <= 0
+
+
+def _probe_passes(d, pd):
+    probe = (d.get("probes") or {}).get("readiness")
+    if not probe:
+        return True
+    pport = probe.get("port")
+    if probe.get("kind") not in ("http", "tcp") or not isinstance(pport, int):
+        return True
+    listen = pd.get("listen")
+    return listen is None or pport == listen
+
+
+def _pod_age_step(d, pd):
+    """One tick in a pod's life: ContainerCreating → Running → (probe delay) →
+    Ready → (minReadySeconds) → Available. A pod whose probe never passes simply
+    sits at Running 0/1."""
+    if pd["status"] == "ContainerCreating":
+        pd["boot"] -= 1
+        if pd["boot"] <= 0:
+            pd["status"] = "Running"
+            probe = (d.get("probes") or {}).get("readiness")
+            pd["warm"] = _ticks(probe.get("delay", 0)) if probe else 0
+            pd["mrs"] = _ticks(d.get("minReady", 0))
+            pd["ready"] = pd["warm"] == 0 and _probe_passes(d, pd)
+        return
+    if pd["status"] != "Running":
+        return
+    if not pd["ready"]:
+        if pd.get("warm", 0) > 0:
+            pd["warm"] -= 1
+        pd["ready"] = pd.get("warm", 0) == 0 and _probe_passes(d, pd)
+    elif pd.get("mrs", 0) > 0:
+        pd["mrs"] -= 1
+
+
+def _pod_sig(k):
+    return tuple(sorted((p, pd["status"], bool(pd.get("ready")), pd.get("mrs", 0))
+                        for p, pd in k["pods"].items()))
+
+
+def _rs_name(dname, tkey):
+    return f"{dname}-{_pod_template_hash(dname, tkey)}"
+
+
+def _retire(world, pairs, n):
+    """Mark `n` pods Terminating, the unready ones first — a controller never
+    sacrifices a serving pod while a broken one is available to lose."""
+    pairs = sorted(pairs, key=lambda x: (bool(x[1].get("ready")), x[0]))
+    for _p, pd in pairs[:n]:
+        pd.update(status="Terminating", ready=False)
+    return min(n, len(pairs))
+
+
+def _roll_react(world, dname, d):
+    """The Deployment controller's reaction to the state of the world, once."""
+    k = world.k8s
+    _norm_deploy(dname, d)
+    new, want = d["image"], d["replicas"]
+    before = {t: sum(1 for _p, pd in _live_pods(k, dname) if pd["image"] == t)
+              for t in {pd["image"] for _p, pd in _live_pods(k, dname)}}
+    live = _live_pods(k, dname)
+    newp = [(p, pd) for p, pd in live if pd["image"] == new]
+    oldp = [(p, pd) for p, pd in live if pd["image"] != new]
+    dying_old = any(pd["status"] == "Terminating" and pd["image"] != new
+                    for pd in k["pods"].values() if pd.get("deploy") == dname)
+    surge, unavail = _roll_limits(d)
+    recreate = (d.get("strategy") or {}).get("type") == "Recreate"
+    if oldp and not d.get("roll"):
+        d["roll"] = {"surge": surge, "unavail": unavail, "recreate": recreate,
+                     "peak": len(live), "low": sum(1 for _p, pd in live if pd.get("ready")),
+                     "down": 0}
+    if recreate:
+        if oldp:
+            _retire(world, oldp, len(oldp))
+        elif not dying_old and len(newp) < want:
+            for _ in range(want - len(newp)):
+                _spawn_pod(world, dname, d, new, True)
+    else:
+        if len(newp) < want:
+            room = want + surge - len(live) if oldp else want - len(newp)
+            for _ in range(max(0, min(want - len(newp), room))):
+                _spawn_pod(world, dname, d, new, True)
+            if d.get("roll"):               # the surge peak is BEFORE the old pods go
+                d["roll"]["peak"] = max(d["roll"]["peak"], len(_live_pods(k, dname)))
+        if oldp:
+            live = _live_pods(k, dname)
+            avail = sum(1 for _p, pd in live if _available(pd))
+            old_now = [(p, pd) for p, pd in live if pd["image"] != new]
+            sick = [x for x in old_now if not x[1].get("ready")]
+            _retire(world, sick, len(sick))
+            healthy = [x for x in old_now if x[1].get("ready")]
+            _retire(world, healthy, min(len(healthy), max(0, avail - (want - unavail))))
+    live = _live_pods(k, dname)
+    newp = [(p, pd) for p, pd in live if pd["image"] == new]
+    if len(newp) > want:                          # scaled down below what already runs
+        _retire(world, newp, len(newp) - want)
+        live = _live_pods(k, dname)
+    after = {t: sum(1 for _p, pd in live if pd["image"] == t)
+             for t in {pd["image"] for pd in k["pods"].values() if pd.get("deploy") == dname}}
+    for t in sorted(set(before) | set(after)):
+        a, b = before.get(t, 0), after.get(t, 0)
+        if a != b:
+            d.setdefault("events", []).append(
+                (k["clock"], f"Scaled {'up' if b > a else 'down'} replica set {_rs_name(dname, t)} "
+                             f"from {a} to {b}"))
+    roll = d.get("roll")
+    if roll:
+        roll["peak"] = max(roll["peak"], len(live))
+        roll["low"] = min(roll["low"], sum(1 for _p, pd in live if pd.get("ready")))
+        gone = not any(pd["image"] != new for pd in k["pods"].values() if pd.get("deploy") == dname)
+        # A Recreate rollout is not over until the new pods SERVE — the gap is the point.
+        serving = not recreate or all(pd.get("ready") for _p, pd in live)
+        if gone and len(live) == want and serving:
+            d["last_roll"] = dict(roll, shown=False)
+            # COUPLED with missions/deploy_strategies.py `_rolls`: its objectives read
+            # these records (surge, unavail, recreate, peak, low, down) — change both.
+            world.flags.setdefault("rolls_done", []).append(
+                {k2: roll[k2] for k2 in ("surge", "unavail", "recreate", "peak", "low", "down")})
+            d["roll"], d["stuck"], d["stall"] = None, False, 0
+
+
+def _roll_react_all(world):
+    k = world.k8s
+    for dname, d in k["deployments"].items():
+        _roll_react(world, dname, d)
+    for p in [p for p, pd in k["pods"].items()
+              if pd.get("deploy") and pd["deploy"] not in k["deployments"]]:
+        del k["pods"][p]
+
+
+def _k8s_tick(world):
+    """Let one tick of cluster time pass: pods age, the controller reacts, a
+    rollout that made no progress edges toward its progress deadline."""
+    k = world.k8s
+    k["clock"] += 1
+    sig = _pod_sig(k)
+    for p in [p for p, pd in k["pods"].items() if pd["status"] == "Terminating"]:
+        del k["pods"][p]
+    for pd in list(k["pods"].values()):
+        d = k["deployments"].get(pd.get("deploy"))
+        if d:
+            _pod_age_step(d, pd)
+    _roll_react_all(world)
+    for dname, d in k["deployments"].items():
+        if not d.get("roll"):
+            continue
+        if d["roll"]["recreate"] and not any(
+                pd.get("ready") for _p, pd in _live_pods(k, dname)):
+            d["roll"]["down"] += TICK               # seconds with nothing serving
+        d["stall"] = 0 if _pod_sig(k) != sig else d.get("stall", 0) + 1
+        d["stuck"] = d["stall"] * TICK >= d.get("deadline", 600)
+
+
+def _settle(world):
+    """Run the clock until the cluster stops changing — how a mission's pre-built
+    deployments start Ready instead of mid-boot — then forget the history."""
+    k = world.k8s
+    for _ in range(80):
+        sig = _pod_sig(k)
+        _k8s_tick(world)
+        if _pod_sig(k) == sig and not any(
+                pd["status"] == "ContainerCreating" or pd.get("warm", 0) or pd.get("mrs", 0)
+                for pd in k["pods"].values()):
+            break
+    for pd in k["pods"].values():
+        pd["born"] = k["clock"] - 120
+    for dname, d in k["deployments"].items():
+        d.setdefault("revlog", [{"rev": 1, "tkey": d["image"], "cause": None}])
+        d["events"] = [(k["clock"] - 120, f"Scaled up replica set "
+                                          f"{_rs_name(dname, d['image'])} from 0 to {d['replicas']}")]
+    world.flags.pop("rolls_done", None)
+
+
+def _age(world, pd):
+    """A pod's AGE column: real once the world has a clock, a flat 42s before."""
+    k = world.k8s
+    if "born" not in pd or not world.flags.get("k8s_stepwise"):
+        return "42s"
+    secs = max(0, (k["clock"] - pd["born"]) * TICK)
+    return f"{secs}s" if secs < 120 else f"{secs // 60}m"
+
+
+def _rollout_progress(k, dname, d):
+    """kubectl's own three 'Waiting for…' sentences, in its own order, or None
+    once the rollout is complete."""
+    live = _live_pods(k, dname)
+    updated = sum(1 for _p, pd in live if pd["image"] == d["image"])
+    avail = sum(1 for _p, pd in live if _available(pd))
+    if updated < d["replicas"]:
+        return f'{updated} out of {d["replicas"]} new replicas have been updated...'
+    if len(live) > updated:
+        return f"{len(live) - updated} old replicas are pending termination..."
+    if avail < updated:
+        return f"{avail} of {updated} updated replicas are available..."
+    return None
+
+
 # ------------------------------------------------------------ manifest YAML --
 def _yaml_block(text, key):
     """The lines nested under `key:` — indentation is the only structure a
@@ -3228,7 +3529,10 @@ def _yaml_block(text, key):
     indent = len(m.group(1))
     out = []
     for line in text[m.end():].splitlines():
-        if line.strip() and len(line) - len(line.lstrip()) <= indent:
+        depth = len(line) - len(line.lstrip())
+        # A sequence may sit at its parent's own indent (`containers:` then
+        # `- name: web` flush under it) — that is still the parent's content.
+        if line.strip() and depth <= indent and not (depth == indent and line.lstrip().startswith("- ")):
             break
         out.append(line)
     return "\n".join(out)
@@ -3365,6 +3669,10 @@ def _parse_manifests(text):
         m = re.search(r"containerPort:\s*(\d+)", chunk)
         if m:
             doc["containerPort"] = int(m.group(1))
+        m = re.search(r"targetPort:\s*(\d+)", chunk)
+        if m:
+            doc["targetPort"] = int(m.group(1))
+        doc["explicit_ns"] = bool(ns)
         # The pod template's own label is what a Service selector must match, so
         # prefer it over the first `app:` in the file (which is the selector).
         tmpl = _yaml_block(chunk, "template")
@@ -3375,6 +3683,28 @@ def _parse_manifests(text):
         cname = _yaml_scalar(_yaml_block(chunk, "containers"), "name")
         if cname:
             doc["container"] = cname
+        # What makes two pods differ when they share an image: the labels a
+        # selector reads, and the args that turn one http-echo into v1 or v2.
+        def labelmap(block):
+            return {key: re.sub(r"\s+#.*$", "", val) for key, val in _yaml_map(block).items()}
+        if tmpl and _yaml_block(tmpl, "labels"):
+            doc["podLabels"] = labelmap(_yaml_block(tmpl, "labels"))
+        sel = labelmap(_yaml_block(spec, "selector")) if spec is not None else {}
+        if sel:
+            doc["selector"] = sel
+        notes = labelmap(_yaml_block(meta, "annotations")) if meta else {}
+        if notes:
+            doc["annotations"] = notes
+        cblock = _yaml_block(chunk, "containers")
+        raw_args = _yaml_scalar(cblock, "args")
+        if raw_args:
+            doc["args"] = [a.strip().strip("\"'") for a in raw_args.strip("[]").split(",") if a.strip()]
+        elif _yaml_block(cblock, "args"):
+            doc["args"] = [ln.strip()[1:].strip().strip("\"'")
+                           for ln in _yaml_block(cblock, "args").splitlines() if ln.strip().startswith("-")]
+        if doc["kind"] == "Deployment":
+            doc["minReady"] = _yaml_int(chunk, "minReadySeconds", 0)
+            doc["deadline"] = _yaml_int(chunk, "progressDeadlineSeconds", 600)
         res = _yaml_block(chunk, "resources")
         if res is not None:
             req, lim = _yaml_block(res, "requests"), _yaml_block(res, "limits")
@@ -3393,7 +3723,8 @@ def _parse_manifests(text):
             ru = _yaml_block(strat, "rollingUpdate")
             doc["strategy"] = {"type": _yaml_scalar(strat, "type", "RollingUpdate"),
                                "maxSurge": _yaml_scalar(ru, "maxSurge"),
-                               "maxUnavailable": _yaml_scalar(ru, "maxUnavailable")}
+                               "maxUnavailable": _yaml_scalar(ru, "maxUnavailable"),
+                               "hasRolling": ru is not None}
         data = _yaml_block(chunk, "data") or _yaml_block(chunk, "stringData")
         if data is not None:
             doc["data"] = _yaml_map(data)
@@ -3420,6 +3751,82 @@ def _apply_verb(k, kind, name, ns, doc, existed):
     if not existed:
         return "created"
     return "unchanged" if k["spec"].get((kind, name, ns)) == doc else "configured"
+
+
+CHANGE_CAUSE = "kubernetes.io/change-cause"
+
+
+def _log_revision(d, tkey, cause):
+    """The Deployment's revision history the way Kubernetes keeps it: one row per
+    ReplicaSet, and going BACK to an old template renumbers it as the newest
+    revision (which is why `rollout undo` leaves 2 and 3, never 1 and 2)."""
+    log = d.setdefault("revlog", [])
+    if log and log[-1]["tkey"] == tkey:
+        if cause is not None:
+            log[-1]["cause"] = cause
+        return
+    log[:] = [r for r in log if r["tkey"] != tkey]
+    log.append({"rev": max((r["rev"] for r in log), default=0) + 1, "tkey": tkey, "cause": cause})
+    d["revision"] = log[-1]["rev"]
+
+
+def _deploy_valid(world, doc, io):
+    """The API server's refusals for a Deployment — False after printing one.
+    These are validation rules, not simulation: a Recreate Deployment really
+    cannot carry a rollingUpdate block, and surge + unavailable really cannot
+    both be zero (the rollout could never take a first step)."""
+    name, strat = doc["name"], doc.get("strategy") or {}
+    err = None
+    if strat.get("type") == "Recreate" and strat.get("hasRolling"):
+        err = ("spec.strategy.rollingUpdate: Forbidden: may not be specified when strategy "
+               "`type` is 'Recreate'")
+        tip = ("Recreate has no surge and no budget — it stops everything, then starts. Delete "
+               "the whole rollingUpdate block, not just its numbers.")
+    elif (strat.get("type") or "RollingUpdate") == "RollingUpdate" and strat.get("hasRolling") \
+            and str(strat.get("maxSurge")).rstrip("%") == "0" \
+            and str(strat.get("maxUnavailable")).rstrip("%") == "0":
+        err = ("spec.strategy.rollingUpdate.maxUnavailable: Invalid value: "
+               'intstr.IntOrString{Type:0, IntVal:0, StrVal:""}: may not be 0 when `maxSurge` is 0')
+        tip = ("with no room to add a pod AND no permission to remove one, a rollout could "
+               "never take its first step — so the API refuses it up front.")
+    else:
+        sel, labels = doc.get("selector"), doc.get("podLabels")
+        if sel and labels and not sel.items() <= labels.items():
+            shown = ", ".join(f'"{key}":"{val}"' for key, val in sorted(labels.items()))
+            err = ("spec.template.metadata.labels: Invalid value: "
+                   f"map[string]string{{{shown}}}: `selector` does not match template `labels`")
+            tip = "the pods must carry every label the selector asks for, or it owns nothing."
+    if err is None:
+        return True
+    io.print(f'The Deployment "{name}" is invalid: {err}')
+    io.print(c(f"({tip})", "dim"))
+    world.flags["_noop"] = True
+    world.flags["api_rejected_" + ("recreate" if "Recreate" in err else "deployment")] = True
+    return False
+
+
+def _overlap_note(world, io, name, ns):
+    """Two Deployments whose selectors also match each other's pods. Kubernetes
+    does not refuse this — it just lets them fight — so the game says it out
+    loud once, the moment it happens."""
+    k = world.k8s
+    d = k["deployments"][name]
+    mine = d.get("selector") or {}
+    for other, od in k["deployments"].items():
+        theirs = od.get("selector") or {}
+        if other == name or od["ns"] != ns or not (mine and theirs):
+            continue
+        if mine.items() <= _pod_labels(od).items():
+            who, sel, whose = name, mine, other
+        elif theirs.items() <= _pod_labels(d).items():
+            who, sel, whose = other, theirs, name
+        else:
+            continue
+        world.flags["selector_overlap"] = True
+        io.print(c(f"(careful: {who}'s selector {_selector_text(sel)} also matches the pods of "
+                   f"{whose}, so two controllers claim the same pods. A second label (color, "
+                   "track) in BOTH selectors is what keeps two Deployments apart.)", "dim"))
+        return
 
 
 def _k8s_apply_doc(world, doc, io, deleting=False):
@@ -3484,9 +3891,14 @@ def _k8s_apply_doc(world, doc, io, deleting=False):
                 io.print(f'Error from server (NotFound): namespaces "{ns}" not found')
                 io.print(c("(create the namespace first — it has its own YAML)", "dim"))
                 return
+            if not _deploy_valid(world, doc, io):
+                return
             prev = k["deployments"].get(name, {})
             verb = _apply_verb(k, kind, name, ns, doc, bool(prev))
-            img = doc.get("image", prev.get("image", "nginx"))
+            # Only a stepwise world tells releases apart by args; everywhere else
+            # `image` stays the bare image string the older missions compare to.
+            img = (_tkey(doc["image"], doc.get("args", ()) if world.flags.get("k8s_stepwise") else ())
+                   if "image" in doc else prev.get("image", "nginx"))
             hist = list(prev.get("history", [])) or [img]
             rev = prev.get("revision", 1)
             if img != hist[-1]:
@@ -3502,11 +3914,19 @@ def _k8s_apply_doc(world, doc, io, deleting=False):
                       "container": doc.get("container", prev.get("container", "app")),
                       "containerPort": doc.get("containerPort", prev.get("containerPort")),
                       "probes": doc.get("probes", {}), "resources": doc.get("resources", {}),
-                      "strategy": doc.get("strategy", {})})
+                      "strategy": doc.get("strategy", {}),
+                      "podLabels": doc.get("podLabels", {}), "selector": doc.get("selector", {}),
+                      "minReady": doc.get("minReady", 0), "deadline": doc.get("deadline", 600),
+                      "annotations": doc.get("annotations", {})})
+            if prev and img != prev.get("image"):
+                d.update(stuck=False, stall=0, roll=None)
+            if world.flags.get("k8s_stepwise"):
+                _log_revision(d, img, d["annotations"].get(CHANGE_CAUSE))
             k["deployments"][name] = _norm_deploy(name, d)
             spec[(kind, name, ns)] = doc
             _reconcile(world)
             io.print(f"{label} {verb}")
+            _overlap_note(world, io, name, ns)
             return
     elif kind == "Service":
         if deleting:
@@ -3520,6 +3940,10 @@ def _k8s_apply_doc(world, doc, io, deleting=False):
             svc = {"ns": ns, "type": doc.get("type", "ClusterIP"),
                    "port": doc.get("port", 80), "app": doc.get("app", name),
                    "clusterIP": _svc_ip(name + "/" + ns)}
+            if doc.get("selector"):
+                svc["selector"] = dict(doc["selector"])      # several labels = a narrower Service
+            if doc.get("targetPort"):
+                svc["targetPort"] = doc["targetPort"]
             if svc["type"] in ("NodePort", "LoadBalancer"):
                 svc["nodePort"] = doc.get("nodePort") or random.randint(30000, 32767)
             k["services"][name] = svc
@@ -3571,15 +3995,27 @@ def _pod_ready(pd):
     return pd.get("status") == "Running" and pd.get("ready", True)
 
 
+def _svc_selector(svc):
+    """What a Service selects on: every label in its selector must be on the pod.
+    One `app` for the Services missions build by hand; blue/green adds `color`."""
+    sel = dict(svc["selector"]) if "selector" in svc else {"app": svc.get("app")}
+    if "app" in sel and svc.get("app") is not None:
+        sel["app"] = svc["app"]         # `app` is the one writer-of-record: the k8s-04 patch moves it
+    return {k: v for k, v in sel.items() if v is not None}
+
+
 def _endpoints_for(world, svc):
     """The pods a Service actually reaches: same namespace, matching label, READY.
     Everything the note warns about — a selector typo, a pod stuck pulling, a
     readiness probe on the wrong port — shows up here as a missing row."""
+    sel = _svc_selector(svc)
+    if not sel:
+        return []                       # an empty selector selects nothing (no Endpoints), not everything
     return sorted(
-        f"{pd.get('ip') or _pod_ip(p)}:{svc.get('port', 80)}"
+        f"{pd.get('ip') or _pod_ip(p)}:{svc.get('targetPort') or svc.get('port', 80)}"
         for p, pd in world.k8s["pods"].items()
         if pd["ns"] == svc.get("ns", "default")
-        and (pd.get("labels") or {}).get("app") == svc.get("app")
+        and sel.items() <= (pd.get("labels") or {}).items()
         and _pod_ready(pd))
 
 
@@ -3663,18 +4099,23 @@ def _empty(io, resource, ns, only):
         io.print(f"No resources found in {ns} namespace.")
 
 
-def _t_pods(world, io, ns, all_ns, only=None, prefix="", wide=False):
+def _t_pods(world, io, ns, all_ns, only=None, prefix="", wide=False, sel=None, labels=False):
     pods = _pick(_pods_in(world, ns, all_ns), ns, True, only)
+    if sel:
+        pods = {p: d for p, d in pods.items() if sel.items() <= (d.get("labels") or {}).items()}
     if not pods:
         return False
     head = (["NAMESPACE"] if all_ns else []) + ["NAME", "READY", "STATUS", "RESTARTS", "AGE"]
     head += ["IP", "NODE"] if wide else []
+    head += ["LABELS"] if labels else []
     rows = []
     for p, d in pods.items():
+        up = _pod_ready(d) or (d["status"] == "Terminating" and d.get("ready", True))
         row = ([d["ns"]] if all_ns else []) + [
-            prefix + p, "1/1" if _pod_ready(d) else "0/1", d["status"],
-            str(d.get("restarts", 0)), "42s"]
-        rows.append(row + ([d.get("ip") or _pod_ip(p), "minikube"] if wide else []))
+            prefix + p, "1/1" if up else "0/1", d["status"],
+            str(d.get("restarts", 0)), _age(world, d)]
+        row += [d.get("ip") or _pod_ip(p), "minikube"] if wide else []
+        rows.append(row + ([_selector_text(d.get("labels") or {})] if labels else []))
     _table(io, head, rows)
     world.flags["get_pods"] = True
     return True
@@ -3733,12 +4174,16 @@ def _t_rs(world, io, ns, all_ns, only=None, prefix=""):
     rows = []
     where = []
     for n, d in _pick(world.k8s["deployments"], ns, all_ns, only).items():
+        busy = 0
         for img in dict.fromkeys(d.get("history", [d["image"]])):
             pods = [pd for pd in world.k8s["pods"].values()
-                    if pd.get("deploy") == n and pd["image"] == img]
+                    if pd.get("deploy") == n and pd["image"] == img and pd["status"] != "Terminating"]
+            busy += bool(pods)
             where.append(d.get("ns", "default"))
             rows.append([f"{prefix}{n}-{_pod_template_hash(n, img)}", len(pods), len(pods),
                          sum(1 for pd in pods if _pod_ready(pd)), "42s"])
+        if busy > 1:
+            world.flags["get_rs_mid_roll"] = True     # two ReplicaSets with pods at once
     if not rows:
         return False
     _table(io, *_ns_col(all_ns, ["NAME", "DESIRED", "CURRENT", "READY", "AGE"], rows,
@@ -4001,6 +4446,10 @@ def _serve(pod, pd):
     assignment picks precisely because it names the pod that answered — which is
     how you SEE a Service load-balancing instead of being told it does."""
     image = pd.get("image", "")
+    if image.split(" ", 1)[0].rsplit("/", 1)[-1].split(":")[0] == "http-echo":
+        # hashicorp/http-echo replies with whatever `-text=` it was started with —
+        # which is why the class stamps the VERSION into it.
+        return next((a[6:] for a in _img_args(image)[1] if a.startswith("-text=")), "")
     if "nginxdemos" in image or "hello" in image:
         return (f"<h1>Server address: {pd.get('ip')}:80</h1>\n"
                 f"<h1>Server name: {pod}</h1>\n"
@@ -4008,6 +4457,38 @@ def _serve(pod, pd):
     if "nginx" in image or "httpd" in image:
         return NGINX_HTML
     return None
+
+
+def _balance(world, svc_name, backing):
+    """kube-proxy picks a backend per CONNECTION, not per user. Seeded by the
+    Service and the request count so a replay is identical — the split still
+    wobbles around the pod ratio, which is the canary lesson."""
+    world.flags["_lb"] = n = world.flags.get("_lb", 0) + 1
+    return random.Random(f"{svc_name}|{n}").choice(backing)
+
+
+def _service_request(world, name, port=80):
+    """One GET against a Service from inside the cluster: (page, why, pod).
+
+    `why` is None on success, else "refused" (no Ready endpoint, or a port the
+    Service doesn't serve), "app_port" (it reached a Ready pod whose app is bound
+    to something other than targetPort) or "empty" (the image serves no HTTP).
+    A pod's Ready flag is only as honest as its probe — without one, a pod
+    listening on the wrong port still takes its share of the traffic."""
+    k = world.k8s
+    svc = k["services"][name]
+    eps = _endpoints_for(world, svc)
+    if not eps or port != svc.get("port", 80):
+        return None, "refused", None
+    ips = {ep.rsplit(":", 1)[0] for ep in eps}
+    backing = [(p, pd) for p, pd in sorted(k["pods"].items())
+               if (pd.get("ip") or _pod_ip(p)) in ips]
+    pod, pd = _balance(world, name, backing)
+    target = svc.get("targetPort")
+    if target and pd.get("listen") and pd["listen"] != target:
+        return None, "app_port", pod
+    page = _serve(pod, pd)
+    return page, (None if page is not None else "empty"), pod
 
 
 def _cluster_http(world, io, url, ns, tool="curl"):
@@ -4027,8 +4508,8 @@ def _cluster_http(world, io, url, ns, tool="curl"):
     what, name = hit
     if what == "service":
         svc = k["services"][name]
-        eps = _endpoints_for(world, svc)
-        if not eps or port != svc.get("port", 80):
+        page, why, _pod = _service_request(world, name, port)
+        if why == "refused":
             io.print(f"{tool}: (7) Failed to connect to {host} port {port} after 1 ms: "
                      "Connection refused")
             io.print(c(f"(the Service object exists — connecting is a different question. "
@@ -4036,10 +4517,16 @@ def _cluster_http(world, io, url, ns, tool="curl"):
                        "points at any Ready pods, and on which port.)", "dim"))
             world.flags["curl_refused"] = True
             return
-        # A Service picks a different backend per connection — so does this.
-        backing = [(p, pd) for p, pd in sorted(k["pods"].items())
-                   if f"{pd.get('ip') or _pod_ip(p)}:{svc['port']}" in eps]
-        page = _serve(*random.choice(backing)) if backing else None
+        if why == "app_port":
+            io.print(f"{tool}: (7) Failed to connect to {host} port {port} after 1 ms: "
+                     "Connection refused")
+            io.print(c(f"(the Service DID route you to a Ready pod — but the app inside listens "
+                       f"on a different port than targetPort {svc['targetPort']}. Ready only means "
+                       "the pod passed the probe it was given; with no readiness probe there is "
+                       "nothing to contradict it. This is what a user sees as FAIL while "
+                       "`kubectl get pods` says 1/1.)", "dim"))
+            world.flags["curl_refused"] = True
+            return
     else:
         pd = k["pods"][name]
         if not _pod_ready(pd):
@@ -4074,12 +4561,15 @@ def _exec_in_pod(world, io, pod, cmd, ns):
         world.flags["_noop"] = True
         return
     if prog in ("curl", "wget"):
-        url = next((a for a in args if not a.startswith("-")), None)
+        flag_vals = {args[i + 1] for i, a in enumerate(args[:-1]) if a in ("-m", "--max-time")}
+        url = next((a for a in args if not a.startswith("-") and a not in flag_vals), None)
         if not url:
             io.print(f"{prog}: try {prog} http://<service-name>")
             world.flags["_noop"] = True
             return
-        if not world.flags.get("_exec_tool_note"):
+        if "curl" in pd["image"]:
+            pass                        # curlimages/curl IS the image that ships curl
+        elif not world.flags.get("_exec_tool_note"):
             world.flags["_exec_tool_note"] = True
             io.print(c(f"(heads-up: the real {pd['image']} image ships no {prog}. On a live cluster "
                        "the reflex is a throwaway debug pod: "
@@ -4190,6 +4680,10 @@ def _deploy_events(world, name):
     d = _norm_deploy(name, world.k8s["deployments"][name])
     hist = d.get("history") or [d["image"]]
     obj = f"deployment/{name}"
+    if d.get("events"):
+        clock = world.k8s.get("clock", 0)
+        return [_ev("Normal", "ScalingReplicaSet", f"{max(0, clock - t) * TICK}s",
+                    "deployment-controller", msg, obj) for t, msg in d["events"][-8:]]
     out = [_ev("Normal", "ScalingReplicaSet", "42s", "deployment-controller",
                f"Scaled up replica set {name}-{_pod_template_hash(name, hist[0])} "
                f"to {d['replicas']}", obj)]
@@ -4242,21 +4736,35 @@ def _describe_deployment(world, io, name):
     ready = sum(1 for pd in pods if _pod_ready(pd))
     updated = sum(1 for pd in pods if pd["image"] == d["image"])
     strat = d.get("strategy") or {}
+    real = bool(d.get("revlog"))            # a Deployment whose revisions are tracked
     io.print(f"Name:                   {name}")
     io.print(f"Namespace:              {d['ns']}")
-    io.print(f"Selector:               app={d['app']}")
+    if real:
+        io.print("Annotations:            " + f"deployment.kubernetes.io/revision: {d['revision']}")
+        cause = d["revlog"][-1].get("cause")
+        if cause:
+            io.print(f"                        {CHANGE_CAUSE}: {cause}")
+    io.print(f"Selector:               {_selector_text(d.get('selector') or {'app': d['app']})}")
     io.print(f"Replicas:               {d['replicas']} desired | {updated} updated | "
              f"{len(pods)} total | {ready} available | {max(0, d['replicas'] - ready)} unavailable")
     io.print(f"StrategyType:           {strat.get('type') or 'RollingUpdate'}")
-    io.print(f"RollingUpdateStrategy:  {strat.get('maxUnavailable') or '25%'} max unavailable, "
-             f"{strat.get('maxSurge') or '25%'} max surge")
+    if real:
+        io.print(f"MinReadySeconds:        {d.get('minReady', 0)}")
+    if strat.get("type") != "Recreate":
+        io.print(f"RollingUpdateStrategy:  {strat.get('maxUnavailable') or '25%'} max unavailable, "
+                 f"{strat.get('maxSurge') or '25%'} max surge")
+    img, args = _img_args(d["image"])
     io.print("Pod Template:")
-    io.print(f"  Labels:  app={d['app']}")
+    io.print(f"  Labels:  {_selector_text(_pod_labels(d))}")
     io.print("  Containers:")
     io.print(f"   {d.get('container', 'app')}:")
-    io.print(f"    Image:      {d['image']}")
+    io.print(f"    Image:      {img}")
     if d.get("containerPort"):
         io.print(f"    Port:       {d['containerPort']}/TCP")
+    if args:
+        io.print("    Args:")
+        for a in args:
+            io.print(f"      {a}")
     res = d.get("resources") or {}
     for side in ("limits", "requests"):
         if res.get(side):
@@ -4279,7 +4787,7 @@ def _describe_deployment(world, io, name):
     io.print(f"  Available      {'True ' if ready else 'False'}   "
              f"{'MinimumReplicasAvailable' if ready else 'MinimumReplicasUnavailable'}")
     io.print(f"  Progressing    {'False' if d.get('stuck') else 'True '}   "
-             f"{'ProgressDeadlineExceeded' if d.get('stuck') else 'NewReplicaSetAvailable'}")
+             f"{'ProgressDeadlineExceeded' if d.get('stuck') else 'ReplicaSetUpdated' if d.get('roll') else 'NewReplicaSetAvailable'}")
     hist = d.get("history", [d["image"]])
     old = [i for i in dict.fromkeys(hist) if i != d["image"]]
     if old:
@@ -4300,6 +4808,8 @@ def _describe_deployment(world, io, name):
                    "serving. `kubectl rollout undo` puts it back.)", "dim"))
     world.flags[f"describe_deploy_{name}"] = True
     world.flags["describe_deployment"] = True
+    if d.get("stuck"):
+        world.flags[f"describe_stuck_{name}"] = True     # read the verdict WHILE it stood
 
 
 def _describe_pod(world, io, real):
@@ -4481,22 +4991,299 @@ def _describe_service(world, io, name):
     eps = _endpoints_for(world, s)
     io.print(f"Name:              {name}")
     io.print(f"Namespace:         {s['ns']}")
-    io.print(f"Selector:          app={s.get('app')}")
+    io.print(f"Selector:          {_selector_text(_svc_selector(s)) or '<none>'}")
     io.print(f"Type:              {s['type']}")
     io.print(f"IP:                {s.get('clusterIP') or _svc_ip(name)}")
     io.print(f"Port:              <unset>  {s.get('port', 80)}/TCP")
+    if s.get("targetPort"):
+        io.print(f"TargetPort:        {s['targetPort']}/TCP")
     if s.get("nodePort"):
         io.print(f"NodePort:          <unset>  {s['nodePort']}/TCP")
     io.print(f"Endpoints:         {','.join(eps) if eps else '<none>'}")
     if not eps:
-        labels = sorted({(pd.get("labels") or {}).get("app") for pd in world.k8s["pods"].values()
-                         if pd["ns"] == s["ns"]} - {None})
+        sel = _svc_selector(s)
+        in_ns = [pd for pd in world.k8s["pods"].values() if pd["ns"] == s["ns"]]
+        if list(sel) == ["app"]:
+            labels = sorted({(pd.get("labels") or {}).get("app") for pd in in_ns} - {None})
+        else:
+            labels = sorted({_selector_text(pd.get("labels") or {}) for pd in in_ns} - {""})
         present = ", ".join(labels) if labels else "none — there are no pods in this namespace"
-        io.print(c(f"(zero endpoints. This Service hunts for pods labelled app={s.get('app')}; the "
+        io.print(c(f"(zero endpoints. This Service hunts for pods labelled {_selector_text(sel) or '<none>'}; the "
                    f"labels actually present in {s['ns']} are: {present}. A selector typo is a 503 "
                    "with no error message anywhere.)", "dim"))
     world.flags[f"describe_svc_{name}"] = True
     world.flags["describe_service"] = True
+
+
+def _extract_selector(args):
+    """Pull `-l app=web,color=blue` / `--selector=…` out of an argument list →
+    ({label: value}, the rest). Equality selectors only — set-based ones
+    (`in`, `notin`) are a real feature this world doesn't model."""
+    sel, rest, i = {}, [], 0
+    while i < len(args):
+        a, val = args[i], None
+        if a in ("-l", "--selector") and i + 1 < len(args):
+            val, i = args[i + 1], i + 2
+        elif a.startswith("--selector="):
+            val, i = a.split("=", 1)[1], i + 1
+        elif a.startswith("-l") and "=" in a:
+            val, i = a[2:], i + 1
+        else:
+            rest.append(a)
+            i += 1
+            continue
+        for part in val.split(","):
+            key, _, v = part.partition("=")
+            if v:
+                sel[key] = v.lstrip("=")
+    return sel, rest
+
+
+def _ctx_scope(k, doc):
+    """A manifest with no `namespace:` lands in the namespace the CURRENT CONTEXT
+    names — which is what `kubectl config set-context --current --namespace=…`
+    changes, and why a forgotten one scatters objects across `default`."""
+    if k.get("ctx_ns") and not doc.get("explicit_ns") and doc["kind"] != "Namespace":
+        doc["ns"] = k["ctx_ns"]
+
+
+def _kubectl_config(world, io, rest, flag_ns=None):
+    """The kubeconfig verbs a course session uses: which namespace am I in?
+    False for any other `config` subcommand (the caller then says it isn't
+    simulated)."""
+    k = world.k8s
+    sub = rest[0] if rest else ""
+    if sub == "set-context" and "--current" in rest:
+        ns = next((a.split("=", 1)[1] for a in rest if a.startswith("--namespace=")), None)
+        if ns is None:
+            ns = flag_ns            # `--namespace X` (space form) was lifted out by _extract_ns
+        if ns is None:
+            return False
+        k["ctx_ns"] = ns
+        io.print('Context "minikube" modified.')
+        io.print(c(f"(every kubectl command now defaults to -n {ns}, and a manifest with no "
+                   "`namespace:` lands there too — until you set it back.)", "dim"))
+        world.flags["ctx_ns_set"] = ns
+    elif sub == "current-context":
+        io.print("minikube")
+    elif sub == "use-context":
+        io.print(f'Switched to context "{rest[1] if len(rest) > 1 else "minikube"}".')
+    elif sub == "get-contexts":
+        _table(io, ["CURRENT", "NAME", "CLUSTER", "AUTHINFO", "NAMESPACE"],
+               [["*", "minikube", "minikube", "minikube", k.get("ctx_ns") or ""]])
+    elif sub == "view" and "--minify" in rest:
+        io.print("contexts:\n- context:\n    cluster: minikube")
+        if k.get("ctx_ns"):
+            io.print(f"    namespace: {k['ctx_ns']}")
+        io.print("    user: minikube\n  name: minikube\ncurrent-context: minikube")
+    else:
+        return False
+    if sub != "set-context":
+        world.flags["_noop"] = True
+    return True
+
+
+def _kubectl_run(world, io, rest, ns):
+    """`kubectl run NAME --image=IMG [-it --rm] [-- cmd]` — one bare pod. With
+    `-it` real kubectl then attaches your terminal to it; a scripted world has
+    no terminal to attach, so the pod just stays up and exec reaches it."""
+    k = world.k8s
+    head = rest[:rest.index("--")] if "--" in rest else rest
+    name = next((a for a in head if not a.startswith("-")), None)
+    image = next((a.split("=", 1)[1] for a in head if a.startswith("--image=")), None)
+    if "--image" in head and head.index("--image") + 1 < len(head):
+        image = head[head.index("--image") + 1]
+        name = next((a for a in head if not a.startswith("-") and a != image), None)
+    if not name or not image:
+        io.print("error: NAME and --image are required: kubectl run <name> --image=<image>")
+        world.flags["_noop"] = True
+        return
+    if ns not in k["namespaces"]:
+        io.print(f'Error from server (NotFound): namespaces "{ns}" not found')
+        world.flags["_noop"] = True
+        return
+    if name in k["pods"]:
+        io.print(f'Error from server (AlreadyExists): pods "{name}" already exists')
+        io.print(c("(imperative commands refuse to run over existing things — delete the pod "
+                   f"first (it lives in namespace {k['pods'][name]['ns']}), or pick another name)",
+                   "dim"))
+        world.flags["_noop"] = True
+        return
+    ok = image_exists(image)
+    k["pods"][name] = {"ns": ns, "deploy": None, "image": image, "restarts": 0,
+                       "status": "Running" if ok else "ImagePullBackOff", "ready": ok,
+                       "labels": {"run": name}, "ip": _alloc_ip(world), "port": None,
+                       "listen": None, "born": k.get("clock", 0)}
+    world.flags[f"ran_{name}"] = True
+    if any(a in ("-it", "-ti", "-i", "--stdin") for a in head):
+        io.print("If you don't see a command prompt, try pressing enter.")
+        io.print(c("(on a real cluster your terminal is now INSIDE the pod, and exiting deletes it "
+                   "because of --rm. This world cannot hold a second terminal, so the pod simply "
+                   f"stays up: reach it with `kubectl exec {name} -- curl -s http://<service>`.)",
+                   "dim"))
+    else:
+        io.print(f"pod/{name} created")
+
+
+def _kubectl_patch(world, io, rest, ns):
+    """`kubectl patch` over the two fields the class patches: a Service's
+    selector (merged key by key, `null` deletes one) and a Deployment's replicas.
+    True when it handled the verb."""
+    k = world.k8s
+    body = next((rest[i + 1] for i, a in enumerate(rest[:-1]) if a in ("-p", "--patch")), None)
+    pos = [a for i, a in enumerate(rest) if not a.startswith("-")
+           and not (i and rest[i - 1] in ("-p", "--patch", "--type"))]
+    word, _, name = (pos[0] if pos else "").partition("/")
+    name = name or (pos[1] if len(pos) > 1 else None)
+    kind = _kind_of(k, word)
+    if kind not in ("services", "deployments") or not name or body is None:
+        return False
+    table = k["services" if kind == "services" else "deployments"]
+    if name not in table or table[name].get("ns", "default") != ns:
+        io.print(f'Error from server (NotFound): {kind if kind == "services" else "deployments.apps"} '
+                 f'"{name}" not found')
+        world.flags["_noop"] = True
+        return True
+    try:
+        doc = json.loads(body)
+    except ValueError:
+        io.print(f'error: unable to parse "{body}": invalid JSON')
+        io.print(c("(wrap the whole patch in SINGLE quotes and use double quotes inside it)", "dim"))
+        world.flags["_noop"] = True
+        return True
+    spec = doc.get("spec") if isinstance(doc, dict) else None
+    obj = table[name]
+    label = f"service/{name}" if kind == "services" else f"deployment.apps/{name}"
+    if kind == "services" and isinstance(spec, dict) and isinstance(spec.get("selector"), dict):
+        merged = dict(_svc_selector(obj))
+        for key, val in spec["selector"].items():
+            if val is None:
+                merged.pop(key, None)
+            else:
+                merged[key] = str(val)
+        if merged == _svc_selector(obj):
+            io.print(f"{label} patched (no change)")
+            world.flags["_noop"] = True
+            return True
+        obj["selector"], obj["app"] = merged, merged.get("app")
+        world.flags[f"patched_svc_{name}"] = dict(merged)
+        io.print(f"{label} patched")
+        io.print(c("(the selector is read live: the very next request goes to whichever pods "
+                   "match now. No pod restarted, nothing was copied — one field moved.)", "dim"))
+    elif kind == "deployments" and isinstance(spec, dict) and isinstance(spec.get("replicas"), int):
+        if obj["replicas"] == spec["replicas"]:
+            io.print(f"{label} patched (no change)")
+            world.flags["_noop"] = True
+            return True
+        obj["replicas"] = spec["replicas"]
+        world.flags[f"scaled_{name}"] = spec["replicas"]
+        _reconcile(world)
+        io.print(f"{label} patched")
+    else:
+        return False
+    return True
+
+
+def _kubectl_annotate(world, io, rest, ns):
+    """`kubectl annotate deployment NAME key=value [--overwrite]` — the one
+    annotation the class sets is `kubernetes.io/change-cause`, the column
+    `rollout history` prints. True when it handled the verb."""
+    k = world.k8s
+    pos = [a for a in rest if not a.startswith("-")]
+    word, _, name = (pos[0] if pos else "").partition("/")
+    if _kind_of(k, word) != "deployments":
+        return False
+    name = name or (pos[1] if len(pos) > 1 else None)
+    pairs = [a for a in pos[1 if "/" in pos[0] else 2:] if "=" in a]
+    if not name or not pairs:
+        return False
+    if name not in k["deployments"] or k["deployments"][name].get("ns") != ns:
+        io.print(f'Error from server (NotFound): deployments.apps "{name}" not found')
+        world.flags["_noop"] = True
+        return True
+    d = _norm_deploy(name, k["deployments"][name])
+    notes = d.setdefault("annotations", {})
+    for pair in pairs:
+        key, _, val = pair.partition("=")
+        if key in notes and notes[key] != val and "--overwrite" not in rest:
+            io.print(f"error: --overwrite is false but found the following declared annotation(s): "
+                     f"'{key}' already has a value ({notes[key]})")
+            world.flags["_noop"] = True
+            return True
+        notes[key] = val
+        if key == CHANGE_CAUSE and d.get("revlog"):
+            d["revlog"][-1]["cause"] = val
+    io.print(f"deployment.apps/{name} annotated")
+    world.flags[f"annotated_{name}"] = True
+    return True
+
+
+def _rollout_status(world, io, name, d):
+    """`rollout status`: block until the rollout finishes or gives up. Real
+    kubectl really waits — here the clock is fast-forwarded and the same
+    sentences print, in kubectl's own wording."""
+    k = world.k8s
+    last = None
+    while True:
+        if d.get("stuck"):
+            io.print(f'error: deployment "{name}" exceeded its progress deadline')
+            io.print(c(f"(real kubectl BLOCKED here for progressDeadlineSeconds "
+                       f"({d.get('deadline', 600)}s) before giving up; this world fast-forwards "
+                       "the clock. The exit code is non-zero — that is the line a CI job fails "
+                       "on, and the Deployment itself is NOT rolled back.)", "dim"))
+            world.flags[f"rollout_status_{name}"] = "stuck"
+            return
+        msg = _rollout_progress(k, name, d)
+        if msg is None and not d.get("roll"):
+            break
+        if msg and msg != last:
+            io.print(f'Waiting for deployment "{name}" rollout to finish: {msg}')
+            last = msg
+        _k8s_tick(world)
+    io.print(f'deployment "{name}" successfully rolled out')
+    roll = d.get("last_roll")
+    if roll and not roll["shown"]:
+        roll["shown"] = True
+        kind = (f"Recreate: every old pod stopped before the first new one started — about "
+                f"{roll['down']}s with no Ready pod behind the Service"
+                if roll["recreate"] else
+                f"maxSurge {roll['surge']} / maxUnavailable {roll['unavail']}")
+        io.print(c(f"({kind} — at most {roll['peak']} pods existed at once and as few as "
+                   f"{roll['low']} were Ready. `get pods -w` in a second terminal is how you "
+                   "would have counted them live.)", "dim"))
+    world.flags[f"rollout_status_{name}"] = "ok"
+
+
+def _rollout_undo(world, io, name, d, args):
+    """`rollout undo [--to-revision=N]` against tracked revisions: the old
+    ReplicaSet is scaled back up, and — as in the real API — it takes the NEWEST
+    revision number."""
+    log = d.get("revlog") or []
+    want = next((int(a.split("=", 1)[1]) for a in args
+                 if a.startswith("--to-revision=") and a.split("=", 1)[1].isdigit()), None)
+    pick = (next((r for r in log if r["rev"] == want), None) if want
+            else log[-2] if len(log) > 1 else None)
+    if pick is None:
+        io.print(f"error: unable to find specified revision {want} in history" if want else
+                 f'error: no rollout history found for deployment "{name}"')
+        world.flags["_noop"] = True
+        return
+    if pick["tkey"] == d["image"]:
+        io.print(f"deployment.apps/{name} skipped rollback (current template already matches "
+                 f"revision {pick['rev']})")
+        world.flags["_noop"] = True
+        return
+    cause = pick["cause"]
+    d["image"] = pick["tkey"]
+    d.setdefault("history", []).append(pick["tkey"])
+    _log_revision(d, pick["tkey"], cause)
+    d.setdefault("annotations", {})
+    if cause:
+        d["annotations"][CHANGE_CAUSE] = cause
+    d.update(stuck=False, stall=0, roll=None)
+    _reconcile(world)
+    io.print(f"deployment.apps/{name} rolled back")
+    world.flags[f"rolled_back_{name}"] = d["image"]
 
 
 def do_kubectl(world, args, io):
@@ -4521,7 +5308,10 @@ def do_kubectl(world, args, io):
     if k is None:
         io.print("This mission has no Kubernetes world — try `task`.")
         return
+    explicit_ns = any(a in ("-n", "--namespace") for a in args)
     ns, all_ns, args = _extract_ns(args)
+    if k.get("ctx_ns") and not explicit_ns:
+        ns = k["ctx_ns"]
     if not args:
         io.print("kubectl controls the Kubernetes cluster manager.\n"
                  " Basic: get, apply, delete, describe, logs, scale, cluster-info")
@@ -4544,6 +5334,9 @@ def do_kubectl(world, args, io):
         io.print(c("(no cluster is running — start one: minikube start)", "dim"))
         return
 
+    if world.flags.get("k8s_stepwise") and sub != "config":
+        _k8s_tick(world)                # every command is a few seconds of cluster time
+
     if sub == "cluster-info":
         io.print(c("Kubernetes control plane", "green") + " is running at " + c("https://127.0.0.1:32771", "yellow"))
         io.print(c("CoreDNS", "green") + " is running at " + c("https://127.0.0.1:32771/api/v1/namespaces/kube-system/services/kube-dns:dns/proxy", "yellow"))
@@ -4551,6 +5344,10 @@ def do_kubectl(world, args, io):
 
     elif sub == "get":
         out, rest = _extract_out(rest)
+        sel, rest = _extract_selector(rest)
+        watch = any(a in ("-w", "--watch") for a in rest)
+        show_labels = "--show-labels" in rest
+        rest = [a for a in rest if a not in ("-w", "--watch", "--show-labels")]
         if not rest:
             io.print("error: you must specify the type of resource to get"); return
         kinds = [_kind_of(k, x.strip()) for x in rest[0].split(",")]
@@ -4608,7 +5405,8 @@ def do_kubectl(world, args, io):
                              "kube-scheduler-minikube", "storage-provisioner")])
                     world.flags["get_pods_system"] = True
                     continue
-                if not _t_pods(world, io, ns, all_ns, only, wide=(out == "wide")):
+                if not _t_pods(world, io, ns, all_ns, only, wide=(out == "wide"), sel=sel,
+                               labels=show_labels):
                     _empty(io, "pods", where, only)
                     others = {d["ns"] for d in k["pods"].values()}
                     if others and not only:
@@ -4681,6 +5479,11 @@ def do_kubectl(world, args, io):
                 world.flags["_noop"] = True     # a refusal is not a move
                 io.print(f'error: the server doesn\'t have a resource type "{kind}"'
                          + _suggest(kind, K8S_ALIASES))
+        if watch:
+            io.print(c("(-w keeps the command open and streams every change on a real terminal. "
+                       "This world prints one frame per command — run it again for the next "
+                       "one; time passes between them.)", "dim"))
+            world.flags["get_watch"] = True
 
     elif sub == "apply":
         if "-f" not in rest:
@@ -4696,6 +5499,7 @@ def do_kubectl(world, args, io):
             docs.extend(_parse_manifests(world.files[f]))
         docs.sort(key=lambda d: 0 if d["kind"] == "Namespace" else 1)
         for doc in docs:
+            _ctx_scope(k, doc)
             _k8s_apply_doc(world, doc, io)
         world.flags["applied"] = world.flags.get("applied", set()) | set(files)
 
@@ -4708,6 +5512,7 @@ def do_kubectl(world, args, io):
                 if f in world.files:
                     docs.extend(_parse_manifests(world.files[f]))
             for doc in reversed(docs):
+                _ctx_scope(k, doc)
                 _k8s_apply_doc(world, doc, io, deleting=True)
             world.flags["deleted_f"] = True
             return
@@ -4913,7 +5718,7 @@ def do_kubectl(world, args, io):
         if "=" not in pair or target not in k["deployments"]:
             io.print("Usage: kubectl set image deployment/<name> <container>=<image>"); return
         d = _norm_deploy(target, k["deployments"][target])
-        new = pair.split("=", 1)[1]
+        new = _tkey(pair.split("=", 1)[1], _img_args(d["image"])[1])
         if new == d["image"]:
             io.print(f"deployment.apps/{target} image updated (no change)")
             world.flags["_noop"] = True
@@ -4921,6 +5726,9 @@ def do_kubectl(world, args, io):
         d["history"].append(new)
         d["image"] = new
         d["revision"] += 1
+        if world.flags.get("k8s_stepwise"):
+            _log_revision(d, new, None)
+            d.update(stuck=False, stall=0, roll=None)
         # No pod deletion here: the reconcile loop decides who lives. If the new
         # tag can't be pulled it keeps the old pods serving and parks the surge
         # pod in ImagePullBackOff — which is the whole point of the exercise.
@@ -4933,11 +5741,16 @@ def do_kubectl(world, args, io):
 
     elif sub == "rollout":
         action = rest[0] if rest else ""
-        target = rest[1].split("/")[-1] if len(rest) > 1 else ""
+        tail = [a for a in rest[1:] if not a.startswith("-")]
+        if len(tail) > 1 and tail[0] in ("deployment", "deployments", "deploy", "deployment.apps"):
+            tail = tail[1:]             # `rollout undo deployment web` == `deployment/web`
+        target = tail[0].split("/")[-1] if tail else ""
         if target not in k["deployments"]:
             io.print(f'Error from server (NotFound): deployments.apps "{target}" not found'); return
         d = _norm_deploy(target, k["deployments"][target])
-        if action == "status":
+        if action == "status" and world.flags.get("k8s_stepwise"):
+            _rollout_status(world, io, target, d)
+        elif action == "status":
             if not d.get("stuck"):
                 io.print(f'deployment "{target}" successfully rolled out')
             else:
@@ -4950,6 +5763,8 @@ def do_kubectl(world, args, io):
                            "the verdict is identical. progressDeadlineSeconds is what eventually turns "
                            "a hung rollout into an error you can see in CI.)", "dim"))
             world.flags[f"rollout_status_{target}"] = "stuck" if d.get("stuck") else "ok"
+        elif action == "undo" and d.get("revlog"):
+            _rollout_undo(world, io, target, d, rest)
         elif action == "undo":
             if len(d.get("history", [])) < 2:
                 io.print(f'error: no rollout history found for deployment "{target}"')
@@ -4964,7 +5779,8 @@ def do_kubectl(world, args, io):
         elif action == "history":
             io.print(f"deployment.apps/{target}")
             _table(io, ["REVISION", "CHANGE-CAUSE"],
-                   [[i, "<none>"] for i in range(1, d.get("revision", 1) + 1)])
+                   [[r["rev"], r["cause"] or "<none>"] for r in d["revlog"]] if d.get("revlog")
+                   else [[i, "<none>"] for i in range(1, d.get("revision", 1) + 1)])
             world.flags[f"rollout_history_{target}"] = True
         elif action == "restart":
             for p in [p for p, pd in k["pods"].items() if pd.get("deploy") == target]:
@@ -5011,6 +5827,14 @@ def do_kubectl(world, args, io):
                  "DESCRIPTION:\n     (offline field documentation — the real command documents EVERY field\n"
                  "     of every resource. Try it on a real cluster: kubectl explain pod.spec)")
         world.flags["explain"] = True
+
+    elif sub == "run":
+        _kubectl_run(world, io, rest, ns)
+
+    elif ((sub == "config" and _kubectl_config(world, io, rest, ns if explicit_ns else None))
+          or (sub == "patch" and _kubectl_patch(world, io, rest, ns))
+          or (sub == "annotate" and _kubectl_annotate(world, io, rest, ns))):
+        pass
 
     elif sub in KUBECTL_UNSIMULATED:
         world.flags["_noop"] = True
@@ -7220,15 +8044,15 @@ TOOL_VERSION_LINES = {
 }
 
 # Tools that ARE in the game, but live in other missions' handlers. `aws` earns
-# its place here rather than in REAL_WORLD's "not simulated" atlas: Terraform's
-# day-two mission answers `sts get-caller-identity`, `s3api create-bucket` and
-# `s3 ls`, so calling it unsimulated stopped being true.
+# its place here rather than in REAL_WORLD's "not simulated" atlas: the AWS
+# missions (the class 10 lab) and Terraform's S3 remote-state lab both answer it,
+# so calling it unsimulated stopped being true.
 MISSION_TOOLS = {
     "helm": "the ⎈ Helm missions", "terraform": "the 🏗️ Terraform missions",
     "ansible": "the 📜 Ansible missions", "ansible-playbook": "the 📜 Ansible missions",
     "ansible-doc": "the 📜 Ansible missions", "argocd": "the 🔁 GitOps missions",
     "rabbitmqctl": "the 📨 RabbitMQ mission",
-    "aws": "the 🏗️ Terraform missions (the S3 remote-state lab)",
+    "aws": "the 🔶 AWS missions (the class 10 lab) and the 🏗️ Terraform missions",
 }
 
 

@@ -33,10 +33,10 @@ whatever window you're in:
   🗡️  learn DevOps by typing the real commands
   💭 If it isn't in version control, it doesn't exist.
 ───────────────────────────────────────────────────────────────────────
-  reader · Level 2 Tinkerer · 140 XP · 2/30 missions
+  reader · Level 2 Tinkerer · 140 XP · 2/36 missions
   🖥️  real-machine tips: Linux (fedora-family)
 
-🗺️  MISSION MAP ────────────────────────────────────────── 2/30 complete
+🗺️  MISSION MAP ────────────────────────────────────────── 2/36 complete
 
 🐧 Linux ────────────────────────────────────────────────────────── 2/4
    ✅ 1. First Contact 🐧 — files, trees and permissions · · best 95 XP
@@ -263,7 +263,7 @@ python quest.py --sync-vault    # re-render that note right now
 
 ## Missions
 
-30 of them, in course order. The numbers match the mission map in the game.
+36 of them, in course order. The numbers match the mission map in the game.
 
 | # | mission | trains |
 |---|---|---|
@@ -288,19 +288,25 @@ python quest.py --sync-vault    # re-render that note right now
 | ⎈ 19 | Ship It To Dev ⎈ | **Assignment A**: values files, `-n dev --create-namespace`, `upgrade --install`, `--set` beats `-f`, image tags, rollback |
 | 🔁 20 | The Robot Deploys 🤖 | GitOps loop: push → CI bumps tag → ArgoCD syncs (and why `:latest` is not a deploy) |
 | 🔁 21 | Drift and the Undo Button 🧲 | reading an Application manifest, `selfHeal` undoing `kubectl scale`, rollback by `git revert` + push |
-| 📜 22 | Agentless Army | inventory, ad-hoc modules, `--check`, playbook, **idempotency**, handlers |
-| 📜 23 | Playbook Pro 📜 | the group-name gotcha, `--tags`, `register` + `when`, per-host Jinja2, building a role |
-| 📜 24 | Automation Alchemist 🧪 | **the class-14 dockerized lab**: compose up, SSH keys propagating, host vs control node, both playbooks, a 3rd node in three files |
-| 🏗️ 25 | Declare the Cloud | terraform init → validate → plan → apply → the implicit dependency graph → destroy |
-| 🏗️ 26 | Day Two 🔐 | variables, outputs living in state, a `~` diff, locking an open SSH rule, migrating state to an S3 backend |
-| 📨 27 | Post Office | compose, producer/queue/consumer, durability, ack vs auto-ack, exchanges, the management API |
-| 📨 28 | Ticket Rail 🍳 | competing consumers, blind round-robin vs `prefetch_count=1` fair dispatch, killing a worker mid-message |
-| 🛰️ 29 | **THE CAMPAIGN** | the whole course in one run: terraform → ansible → kubectl → helm → argocd → weather through the queue → destroy |
-| 🛰️ 30 | Eyes on the Sky 📊 | capstone part 4: CRDs `--server-side`, `helm install --skip-crds`, a RabbitMQ ServiceMonitor on 15692, Grafana on a NodePort |
+| 📊 22 | Eyes on Everything 📊 | **the class-9 Observability Lab**: dev + prod namespaces, `helm repo add` (twice), `upgrade --install` per environment, Loki, port-forwards, a HighCPU alert rule, dev/prod parity |
+| 🔶 23 | Cloud Counter ☁️ | **the class-10 AWS Free Tier lab, part 1**: `aws configure` (never a real key), `sts get-caller-identity`, IAM users and policies, S3, an EC2 t2.micro |
+| 🔶 24 | Cloud Cleanup 🧹 | **part 2**: a VPC and subnet, a Lambda with its role, CloudWatch logs, and the graded teardown in dependency order down to a zero bill |
+| 📜 25 | Agentless Army | inventory, ad-hoc modules, `--check`, playbook, **idempotency**, handlers |
+| 📜 26 | Playbook Pro 📜 | the group-name gotcha, `--tags`, `register` + `when`, per-host Jinja2, building a role |
+| 📜 27 | Automation Alchemist 🧪 | **the class-14 dockerized lab**: compose up, SSH keys propagating, host vs control node, both playbooks, a 3rd node in three files |
+| 🏗️ 28 | Declare the Cloud | terraform init → validate → plan → apply → the implicit dependency graph → destroy |
+| 🏗️ 29 | Day Two 🔐 | variables, outputs living in state, a `~` diff, locking an open SSH rule, migrating state to an S3 backend |
+| 📨 30 | Post Office | compose, producer/queue/consumer, durability, ack vs auto-ack, exchanges, the management API |
+| 📨 31 | Ticket Rail 🍳 | competing consumers, blind round-robin vs `prefetch_count=1` fair dispatch, killing a worker mid-message |
+| 🚦 32 | Rolling Update 🔄 | **the class-14 Deployment Strategies assignment, task 1**: a user loop against the Service, `maxSurge`/`maxUnavailable` in three settings, two ReplicaSets mid-roll, `rollout history` and `undo` |
+| 🚦 33 | Broken Release 🧯 | **tasks 2–3**: a broken v3 that fools Kubernetes without a readiness probe, the probe that stalls it (`ProgressDeadlineExceeded`, no automatic rollback), Recreate and its measured downtime |
+| 🚦 34 | Blue/Green & Canary 🔵🟢 | **tasks 4–5**: two Deployments behind one Service, a preview Service, `kubectl patch` to flip and flip back, a 9:1 canary promoted by scaling, aborting a bad canary |
+| 🛰️ 35 | **THE CAMPAIGN** | the whole course in one run: terraform → ansible → kubectl → helm → argocd → weather through the queue → destroy |
+| 🛰️ 36 | Eyes on the Sky 📊 | capstone part 4: CRDs `--server-side`, `helm install --skip-crds`, a RabbitMQ ServiceMonitor on 15692, Grafana on a NodePort |
 
-Missions 1–4, 8, 12, 13, 14, 16, 17, 19 and 24 mirror the course's actual graded
-assignments and labs — beat them here first, then do the real thing with
-confidence. Missions 29–30 are the capstone dress rehearsal: don't touch them
+Missions 1–4, 8, 12, 13, 14, 16, 17, 19, 22–24, 27 and 32–34 mirror the course's
+actual graded assignments and labs — beat them here first, then do the real thing
+with confidence. Missions 35–36 are the capstone dress rehearsal: don't touch them
 until the others fall.
 
 ### 🔁 Behind on classes?
@@ -338,7 +344,7 @@ your save file. All three run in CI, and `main` requires them green.
 
 ## Also in this repo: ⚡ the quick quiz
 
-`quiz/quiz.py` — a zero-setup rapid-fire quiz across **all** course topics: 120 questions
+`quiz/quiz.py` — a zero-setup rapid-fire quiz across **all** course topics: 178 questions
 over Linux, Docker, Git, K8s, Helm, Ansible, Terraform, RabbitMQ, GitOps, the SkyWatch
 capstone and the DevOps foundations — broader than the missions. Perfect for a
 5-minute warm-up when a full mission is too much:

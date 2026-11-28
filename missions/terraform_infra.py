@@ -1027,6 +1027,8 @@ def _tf(world, m, io):
 
 
 # --------------------------------------------------------------- aws cli --
+# COUPLING: imported by missions/aws_cloud.py (sts get-caller-identity AND the iam list-users row
+# are parsed from it). Keep the name and the JSON shape, or update aws_cloud with it.
 _IDENTITY = ('{\n    "UserId": "AIDAEXAMPLE6QRSTUVWXY",\n'
              '    "Account": "123456789012",\n'
              '    "Arn": "arn:aws:iam::123456789012:user/student"\n}')
@@ -1135,6 +1137,7 @@ def _aws(world, m, io):
                "dim"))
 
 
+# COUPLING: imported by missions/aws_cloud.py. Keep the name and (args, name) signature.
 def _flag(args, name):
     for i, a in enumerate(args):
         if a == name and i + 1 < len(args):
