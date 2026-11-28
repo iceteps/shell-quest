@@ -20,7 +20,7 @@ import random
 import sys
 
 from engine import (ASSIST_CAP, ASSIST_COST, IO, OS_NAMES, QUOTES, assists_on, c,
-                    clear_screen, detect_os, disp_width, fit_columns, grid, heading,
+                    clear_screen, detect_os, disp_width, fit, fit_columns, grid, heading,
                     leader, level, load_config, load_profile, menu_width, meter,
                     os_label, pad, print_setup, prompt_line, rule, run_mission,
                     save_config, save_profile, screen_too_small, set_emoji_width,
@@ -96,8 +96,9 @@ def ask_os(profile):
     always Linux; this only aims the 🌍 real-world advice at the right OS."""
     guess = detect_os()
     print(c("\n🖥️  Which machine are you on for real?", "cyan"))
-    print(c("   The world in here is always Linux — this only decides the install/sudo/"
-            "which-vs-where advice you get.", "dim"))
+    for line in wrap_text("The world in here is always Linux — this only decides the "
+                          "install/sudo/which-vs-where advice you get.", indent="   "):
+        print(c(line, "dim"))
     for i, (key, label) in enumerate(OS_NAMES.items(), 1):
         star = c("  ← detected", "dim") if key == guess else ""
         print(f"   {i}. {label}{star}")
@@ -109,7 +110,9 @@ def ask_os(profile):
     choice = by_num.get(int(raw)) if raw.isdigit() else (raw if raw in OS_NAMES else None)
     profile["os"] = choice or guess
     set_player_os(profile["os"])
-    print(c(f"   → tips tuned for {os_label()}. Change any time with `os <name>`.", "green"))
+    for line in wrap_text(f"→ tips tuned for {os_label()}. Change any time with `os <name>`.",
+                          indent="   "):
+        print(c(line, "green"))
 
 
 def map_parts(profile, w, tight=False, squeeze=False):
@@ -244,9 +247,13 @@ def draw_screen(profile, quote=None, offset=0):
         print(line)
     if more:
         pct = round(100 * top / last_offset) if last_offset else 100
-        print(spread(c(f"  ▾ {pct:>3}%  ", "cyan")
-                     + c("(Home = back to the top)" if top else "(scroll for the rest)", "dim"),
-                     c("↑ ↓ PgUp PgDn scroll · Home · End — no Enter needed", "dim"), w))
+        left = (c(f"  ▾ {pct:>3}%  ", "cyan")
+                + c("(Home = back to the top)" if top else "(scroll for the rest)", "dim"))
+        keys = c("↑ ↓ PgUp PgDn scroll · Home · End — no Enter needed", "dim")
+        # Squeezed, the key legend goes before the position does: the footer
+        # is one line, and a wrapped one pushes the prompt off the window.
+        fits = disp_width(left) + disp_width(keys) + 2 <= w
+        print(spread(left, keys, w) if fits else fit(left, w))
     return index, last_offset
 
 
@@ -276,7 +283,7 @@ CATCHUP_ROUTE = [
     ("rabbitmq", "Class 13 - RabbitMQ Messaging",
      "RabbitMQ Producer, Consumer & Queue System"),
     ("strategies", "Kubernetes Deployment Strategies",
-     "Deployment Strategies: rolling, ramped + probe, recreate, blue/green, canary"),
+     "Deployment Strategies: rolling, ramped + probe, recreate, blue/green, canary, the ingress-canary bonus — and `quiz --scenarios` for the written questions"),
     ("capstone", "SkyWatch Capstone",
      "the graduation project — build SkyWatch for real, then terraform destroy it"),
 ]
@@ -761,6 +768,10 @@ def lint_quiz(path=None):
         if "options" in q:
             if not isinstance(q.get("answer"), int) or not 0 <= q["answer"] < len(q["options"]):
                 problems.append(f"quiz: answer index out of range — {q['q'][:48]}")
+            elif q.get("scenario") and len(q["options"][q["answer"]]) >= max(
+                    len(o) for i, o in enumerate(q["options"]) if i != q["answer"]):
+                # the reasons are what a scenario tests; "pick the longest" must not pass it
+                problems.append(f"quiz: scenario's correct option is the longest — {q['q'][:48]}")
             continue
         if not q.get("accept"):
             problems.append(f"quiz: no options and no accept — {q['q'][:48]}")

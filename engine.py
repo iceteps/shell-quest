@@ -1044,6 +1044,7 @@ class World:
                 "pods": {n: dict(p) for n, p in k.get("pods", {}).items()},
                 "services": {n: dict(s) for n, s in k.get("services", {}).items()},
                 "ctx_ns": k.get("ctx_ns"),      # `kubectl config set-context --current --namespace`
+                "addons": set(k.get("addons", [])),   # `minikube addons enable …`
                 "clock": 0,                     # stepwise worlds: one tick per command
                 # objects: plain kinds -> {(name, ns), ...}
                 "objects": {kind: set(map(tuple, v)) for kind, v in k.get("objects", {}).items()},
@@ -1836,6 +1837,11 @@ def _is_server(world, img, ports):
     return _img_parts(img)[0] not in SHELL_IMAGES
 
 
+# Images whose default CMD is an interactive shell (Docker Hub's own Dockerfiles).
+SHELL_CMD_IMAGES = {"ubuntu": "bash", "debian": "bash", "centos": "bash", "fedora": "bash",
+                    "rockylinux": "bash", "amazonlinux": "bash", "alpine": "sh", "busybox": "sh"}
+
+
 def _docker_run(world, rest, io):
     """`docker run`, including what happens AFTER the container starts — which is
     where the class's flags earn their keep: -d, -it and --rm each change it."""
@@ -1924,6 +1930,10 @@ def _docker_run(world, rest, io):
             io.print(c("   (--rm: removed the moment it exited — `docker ps -a` won't show it. "
                        "The class uses --rm everywhere for exactly this)", "dim"))
 
+    if not cmd and _img_parts(img)[0].rsplit("/", 1)[-1] in SHELL_CMD_IMAGES:
+        # A distro image's default CMD IS a shell, so `docker run -it ubuntu`
+        # is the same as `docker run -it ubuntu bash`.
+        cmd = [SHELL_CMD_IMAGES[_img_parts(img)[0].rsplit("/", 1)[-1]]]
     shellish = bool(cmd) and cmd[0].rsplit("/", 1)[-1] in ("bash", "sh", "ash", "zsh")
     if cmd and (cmd[0] in ("sleep", "top", "watch") or (cmd[0] == "tail" and "-f" in cmd)):
         # A command that blocks keeps the container alive — which is exactly why
@@ -2912,6 +2922,8 @@ def _k8s_exists(k, kind, name, ns):
         return name in k["rbac"]["roles"] and here(k["rbac"]["roles"][name])
     if kind == "RoleBinding":
         return name in k["rbac"]["bindings"] and here(k["rbac"]["bindings"][name][2])
+    if kind == "Pod":
+        return name in k["pods"] and here(k["pods"][name].get("ns", "default"))
     return any(n == name and here(o_ns) for n, o_ns in k["objects"].get(kind, set()))
 
 
@@ -3614,6 +3626,54 @@ def _probe_line(p):
             f"#success={p['success']} #failure={p['failure']}")
 
 
+MANIFEST_EXT = (".yaml", ".yml", ".json")
+
+
+def _manifest_files(world, io, rest, verb="apply"):
+    """The files `kubectl apply|delete` reads: every -f / --filename (repeatable),
+    each a file or a folder. A folder means the manifests directly in it, and
+    -R / --recursive goes into its subfolders — kubectl's own rule. None after
+    printing kubectl's error."""
+    # pflag shorthand: `-R`, `-Rf .`, `-fFILE` and `-f=FILE` are all legal.
+    recursive = any(a == "--recursive" or re.fullmatch(r"-[A-Za-z]*R[A-Za-z]*", a) for a in rest)
+    targets = []
+    for i, a in enumerate(rest):
+        bundled = re.fullmatch(r"-R+f", a)
+        if bundled:
+            a = "-f"
+        if a in ("-f", "--filename"):
+            if i + 1 >= len(rest):
+                io.print("error: flag needs an argument: 'f' in -f" if a == "-f"
+                         else "error: flag needs an argument: --filename")
+                return None
+            targets.append(rest[i + 1])
+        elif a.startswith(("-f=", "--filename=")):
+            targets.append(a.split("=", 1)[1])
+        elif re.fullmatch(r"-R*f.+", a):
+            targets.append(a.split("f", 1)[1])
+    if not targets:
+        io.print("error: must specify one of -f or -k")
+        return None
+    files = []
+    for typed in targets:
+        t = re.sub(r"^(?:\./)+", "", typed) or "."     # `./bonus/x.yaml` is bonus/x.yaml
+        folder = "" if t == "." else t.rstrip("/") + "/"
+        if t in world.files:
+            files.append(t)
+            continue
+        inside = sorted(f for f in world.files if f.startswith(folder) and f.endswith(MANIFEST_EXT)
+                        and (recursive or "/" not in f[len(folder):]))
+        if not folder or any(f.startswith(folder) for f in world.files):
+            if not inside:
+                io.print(f"error: no objects passed to {verb}")
+                return None
+            files.extend(f for f in inside if f not in files)
+        else:
+            io.print(f'error: the path "{typed}" does not exist')
+            return None
+    return files
+
+
 def _parse_manifests(text):
     """Tiny YAML-ish reader — just enough for the course's manifests.
 
@@ -4273,7 +4333,11 @@ def _t_objects(world, io, kind, ns, all_ns, only=None, prefix=""):
                          "RWO" if "ReadWriteOnce" in s.get("accessModes", ["ReadWriteOnce"]) else "RWX",
                          "standard", "42s"])
         elif kind == "ingress":
-            rows.append([prefix + n, "<none>", s.get("host", "*"), "", "80", "42s"])
+            # The CLASS and ADDRESS columns are the controller's to fill: minikube's
+            # addon makes nginx the default IngressClass and publishes the node IP.
+            live = "ingress" in world.k8s["addons"]
+            cls = _yaml_scalar(s.get("raw"), "ingressClassName") or ("nginx" if live else "<none>")
+            rows.append([prefix + n, cls, s.get("host", "*"), MINIKUBE_IP if live else "", "80", "42s"])
         elif kind == "statefulset":
             reps = s.get("replicas", 1)
             rows.append([prefix + n, f"0/{reps}", "42s"])
@@ -4299,7 +4363,7 @@ def _t_objects(world, io, kind, ns, all_ns, only=None, prefix=""):
         head = ["NAMESPACE"] + head
     _table(io, head, rows)
     world.flags[f"get_{kind}"] = True
-    if kind == "ingress":
+    if kind == "ingress" and "ingress" not in world.k8s["addons"]:
         io.print(c("(ADDRESS is empty because no Ingress CONTROLLER is installed — the object "
                    "exists, nothing routes. `minikube addons enable ingress` is the real fix.)", "dim"))
     if pretty in K8S_UNSIMULATED:
@@ -4953,7 +5017,8 @@ def _describe_object(world, io, kind, name, ns):
     if not cluster:
         io.print(f"Namespace:    {hit[1]}")
     io.print(f"Labels:       {doc.get('labels') or '<none>'}")
-    io.print(f"Annotations:  {doc.get('annotations') or '<none>'}")
+    notes = [f"{key}: {val}" for key, val in sorted((doc.get("annotations") or {}).items())]
+    io.print("Annotations:  " + ("\n              ".join(notes) or "<none>"))
     data, body = doc.get("data"), doc.get("raw")
     if data is not None:
         io.print("\nData\n====")
@@ -5307,6 +5372,7 @@ def do_kubectl(world, args, io):
         return
     if k is None:
         io.print("This mission has no Kubernetes world — try `task`.")
+        world.flags["_noop"] = True
         return
     explicit_ns = any(a in ("-n", "--namespace") for a in args)
     ns, all_ns, args = _extract_ns(args)
@@ -5486,14 +5552,10 @@ def do_kubectl(world, args, io):
             world.flags["get_watch"] = True
 
     elif sub == "apply":
-        if "-f" not in rest:
-            io.print("error: must specify one of -f or -k"); return
-        target = rest[rest.index("-f") + 1] if rest.index("-f") + 1 < len(rest) else "."
-        files = sorted(f for f in world.files if f.endswith((".yaml", ".yml"))) if target == "." else [target]
-        if target != "." and target not in world.files:
-            io.print(f'error: the path "{target}" does not exist'); return
-        if not files:
-            io.print("error: no YAML files found in the current directory"); return
+        files = _manifest_files(world, io, rest)
+        if files is None:
+            world.flags["_noop"] = True
+            return
         docs = []
         for f in files:
             docs.extend(_parse_manifests(world.files[f]))
@@ -5504,13 +5566,14 @@ def do_kubectl(world, args, io):
         world.flags["applied"] = world.flags.get("applied", set()) | set(files)
 
     elif sub == "delete":
-        if rest[:1] == ["-f"] or ("-f" in rest):
-            target = rest[rest.index("-f") + 1] if rest.index("-f") + 1 < len(rest) else "."
-            files = sorted(f for f in world.files if f.endswith((".yaml", ".yml"))) if target == "." else [target]
+        if any(re.fullmatch(r"-R*f.*|--filename(?:=.*)?", a) for a in rest):
+            files = _manifest_files(world, io, rest, "delete")
+            if files is None:
+                world.flags["_noop"] = True
+                return
             docs = []
             for f in files:
-                if f in world.files:
-                    docs.extend(_parse_manifests(world.files[f]))
+                docs.extend(_parse_manifests(world.files[f]))
             for doc in reversed(docs):
                 _ctx_scope(k, doc)
                 _k8s_apply_doc(world, doc, io, deleting=True)
@@ -5523,6 +5586,46 @@ def do_kubectl(world, args, io):
             kind_part, one = rest[0].split("/", 1)
             kind, rest = _kind_of(k, kind_part), [kind_part, one] + rest[1:]
         name = rest[1] if len(rest) > 1 else None
+        selector = next((rest[i + 1] for i, a in enumerate(rest[:-1]) if a in ("-l", "--selector")),
+                        next((a.split("=", 1)[1] for a in rest if a.startswith("--selector=")), None))
+        if "--all" in rest or selector is not None:
+            # By label or all at once — pods only here, which is where students use it.
+            world.flags["_noop"] = True
+            if kind != "pods":
+                io.print(c(f"(--all / -l on {rest[0]} isn't simulated — delete pods that way, or "
+                           "the rest by name or with -f <file>)", "dim"))
+                return
+            terms = [t.strip() for t in (selector or "").split(",") if t.strip()]
+            parsed = [re.fullmatch(r"(!?)([\w./-]+)(?:(==?|!=)(\S*))?", t) for t in terms]
+            if not all(parsed):
+                io.print(c("(set-based selectors — `in (…)`, `notin` — aren't simulated; this "
+                           "world matches k=v, k!=v, k and !k)", "dim"))
+                return
+
+            def matches(labels):
+                for neg, key, op, val in (p.groups() for p in parsed):
+                    if op is None and (key in labels) == bool(neg):
+                        return False
+                    if op in ("=", "==") and labels.get(key) != val:
+                        return False
+                    if op == "!=" and labels.get(key) == val:
+                        return False
+                return True
+            hits = sorted(p for p, pd in k["pods"].items() if pd.get("ns", "default") == ns
+                          and matches(pd.get("labels", {})))
+            if not hits:
+                io.print("No resources found")
+                return
+            world.flags.pop("_noop")
+            owned = False
+            for real in hits:
+                owned = owned or bool(k["pods"][real].get("deploy"))
+                del k["pods"][real]
+                io.print(f'pod "{real}" deleted')
+            _reconcile(world)
+            if owned:
+                world.flags["pod_deleted_owned"] = True
+            return
         if kind == "pods" and name:
             real = _find_pod(world, name, ns)
             if not real:
@@ -5819,7 +5922,32 @@ def do_kubectl(world, args, io):
                                          "revision": 1, "history": [img]}
             _reconcile(world)
             io.print(f"deployment.apps/{rest[1]} created")
+        elif any(re.fullmatch(r"-R*f.*|--filename(?:=.*)?", a) for a in rest):
+            # `create -f` makes what is missing and refuses what is there — per
+            # object, the way kubectl reports a half-applied file.
+            files = _manifest_files(world, io, rest, "create")
+            if files is None:
+                world.flags["_noop"] = True
+                return
+            docs = [(f, d) for f in files for d in _parse_manifests(world.files[f])]
+            docs.sort(key=lambda fd: 0 if fd[1]["kind"] == "Namespace" else 1)
+            made = 0
+            for f, doc in docs:
+                _ctx_scope(k, doc)
+                scope = doc["name"] if doc["kind"] == "Namespace" else doc.get("ns")
+                if _k8s_exists(k, doc["kind"], doc["name"], scope):
+                    io.print(f'Error from server (AlreadyExists): error when creating "{f}": '
+                             f'{_api_plural(doc["kind"])} "{doc["name"]}" already exists')
+                else:
+                    _k8s_apply_doc(world, doc, io)
+                    made += 1
+            if made < len(docs):
+                io.print(c("(imperative `create` refuses to run over existing things — declarative "
+                           "`apply -f` converges instead)", "dim"))
+            if not made:
+                world.flags["_noop"] = True
         else:
+            world.flags["_noop"] = True
             io.print("kubectl create: try `create namespace <n>` or `create deployment <n> --image=<img>` — or use apply -f")
 
     elif sub == "explain":
@@ -5856,6 +5984,7 @@ def do_minikube(world, args, io):
     k = world.k8s
     if k is None:
         io.print("This mission has no Kubernetes world — try `task`.")
+        world.flags["_noop"] = True
         return
     sub = args[0] if args else ""
     if sub == "version":
@@ -5902,13 +6031,111 @@ def do_minikube(world, args, io):
         io.print("|-----------|" + "-" * 12 + "|" + "-" * 13 + "|" + "-" * 27 + "|")
         io.print(f"| NAMESPACE |    NAME    | TARGET PORT |            URL            |")
         io.print("|-----------|" + "-" * 12 + "|" + "-" * 13 + "|" + "-" * 27 + "|")
-        io.print(f"| {svc['ns']:<9} | {name:<10} | {svc['port']:<11} | http://192.168.49.2:{node_port} |")
+        io.print(f"| {svc['ns']:<9} | {name:<10} | {svc['port']:<11} | http://{MINIKUBE_IP}:{node_port} |")
         io.print("|-----------|" + "-" * 12 + "|" + "-" * 13 + "|" + "-" * 27 + "|")
         io.print(f"🎉  Opening service {svc['ns']}/{name} in default browser...")
         io.print(c("    (a page with the running app opens — screenshot-worthy!)", "dim"))
         world.flags[f"minikube_service_{name}"] = True
+    elif sub == "ip":
+        if not k["started"]:
+            io.print("❌  Exiting due to MK_NOT_RUNNING: minikube is not running")
+            world.flags["_noop"] = True
+            return
+        io.print(MINIKUBE_IP)
+        world.flags["_noop"] = True
+    elif sub == "addons":
+        _minikube_addons(world, args[1:], io)
     else:
-        io.print("minikube: try start / stop / version / dashboard / service <name>")
+        io.print("minikube: try start / stop / version / ip / addons / dashboard / service <name>")
+
+
+MINIKUBE_IP = "192.168.49.2"
+MINIKUBE_ADDONS = {             # name -> the images `enable` prints, in minikube v1.33's words
+    "ingress": ["registry.k8s.io/ingress-nginx/controller:v1.10.1",
+                "registry.k8s.io/ingress-nginx/kube-webhook-certgen:v1.4.1",
+                "registry.k8s.io/ingress-nginx/kube-webhook-certgen:v1.4.1"],
+    "metrics-server": ["registry.k8s.io/metrics-server/metrics-server:v0.7.1"],
+    "dashboard": ["docker.io/kubernetesui/dashboard:v2.7.0",
+                  "docker.io/kubernetesui/metrics-scraper:v1.0.8"],
+    "ingress-dns": ["gcr.io/k8s-minikube/minikube-ingress-dns:0.0.2"],
+    "default-storageclass": [], "storage-provisioner": [],
+}
+
+
+def _minikube_addons(world, args, io):
+    """`minikube addons list | enable NAME | disable NAME`. Enabling `ingress`
+    is what gives an Ingress object a controller: the ingress-nginx pods start,
+    `kubectl get ingress` fills in CLASS and ADDRESS, and the node IP answers on
+    port 80. The routing itself lives with the one mission that uses it."""
+    k = world.k8s
+    if not k["started"]:
+        io.print("❌  Exiting due to MK_NOT_RUNNING: minikube is not running")
+        world.flags["_noop"] = True
+        return
+    on = k["addons"] | {"default-storageclass", "storage-provisioner"}
+    verb, name = (args + ["", ""])[:2]
+    if verb == "list":
+        io.print("|-----------------------|----------|------------|")
+        io.print("|      ADDON NAME       | PROFILE  |   STATUS   |")
+        io.print("|-----------------------|----------|------------|")
+        for addon in sorted(MINIKUBE_ADDONS):
+            state = "enabled" if addon in on else "disabled"
+            io.print(f"| {addon:<21} | minikube | {state:<10} |")
+        io.print("|-----------------------|----------|------------|")
+        world.flags["_noop"] = True
+    elif verb in ("enable", "disable") and name:
+        if name not in MINIKUBE_ADDONS:
+            io.print(f"❌  Exiting due to MK_ADDON_ENABLE: run callbacks: addon {name} does not exist")
+            io.print(c("(`minikube addons list` shows the names it knows)", "dim"))
+            world.flags["_noop"] = True
+        elif verb == "enable" and name in on:
+            io.print(f"🌟  The '{name}' addon is enabled")
+            io.print(c("(it already was — enabling twice changes nothing)", "dim"))
+            world.flags["_noop"] = True
+        elif verb == "enable":
+            if name == "ingress":
+                io.print("💡  ingress is an addon maintained by Kubernetes. For any concerns "
+                         "contact minikube on GitHub.")
+            for image in MINIKUBE_ADDONS[name]:
+                io.print(f"    ▪ Using image {image}")
+            if name == "ingress":
+                io.print("🔎  Verifying ingress addon...")
+                _ingress_controller(world, True)
+            io.print(f"🌟  The '{name}' addon is enabled")
+            k["addons"].add(name)
+        else:
+            if name not in k["addons"]:
+                world.flags["_noop"] = True       # disabling what was never on changes nothing
+            if name == "ingress":
+                _ingress_controller(world, False)
+            k["addons"].discard(name)
+            io.print(f"🌑  \"The '{name}' addon is disabled\"")
+    else:
+        io.print("Usage: minikube addons [list | enable ADDON_NAME | disable ADDON_NAME]")
+        world.flags["_noop"] = True
+
+
+def _ingress_controller(world, up):
+    """The pods the ingress addon runs, in the namespace it creates. Each gets a
+    real address: a fallback IP can collide with an app pod's and join its Service.
+    `addon` marks them as the cluster's, not the player's — a mission check that
+    counts the player's pods must skip them (k8s-01 does)."""
+    k = world.k8s
+    ns = "ingress-nginx"
+    pods = {"ingress-nginx-admission-create-x7k2p": "Completed",
+            "ingress-nginx-admission-patch-q9w4d": "Completed",
+            "ingress-nginx-controller-768f948f8f-x2vqk": "Running"}
+    if not up:
+        for p in pods:
+            k["pods"].pop(p, None)
+        k["namespaces"].discard(ns)
+        return
+    k["namespaces"].add(ns)
+    for p, status in pods.items():
+        k["pods"][p] = {"ns": ns, "deploy": None, "image": MINIKUBE_ADDONS["ingress"][0 if status == "Running" else 1],
+                        "restarts": 0, "status": status, "ready": status == "Running",
+                        "labels": {"app.kubernetes.io/name": "ingress-nginx"}, "ip": _alloc_ip(world),
+                        "port": None, "listen": None, "born": k.get("clock", 0), "addon": "ingress"}
 
 
 # ----------------------------------------------------------- docker compose --
@@ -7549,16 +7776,26 @@ def do_host(world, prog, args, io):
         return
     if prog == "ls":
         target = next((a for a in args if not a.startswith("-")), None)
-        if target:
-            if target in files:
-                io.print(target)
-            else:
-                io.print(f"ls: cannot access '{target}': No such file or directory")
-                base = target.split(":")[0]
-                if base in COMMON_IMAGES or any(i.startswith(base) for i in world.images):
-                    io.print(c(f"({target} is a docker IMAGE, not a file — images are listed with: docker images)", "dim"))
+        # The host keeps paths as flat keys (`bonus/x.yaml`); ls shows one level
+        # of them, the way a folder looks: `bonus`, then `ls bonus` for inside.
+        every = any(re.fullmatch(r"-[A-Za-z]*[aA][A-Za-z]*", a) for a in args)
+
+        def level(folder):          # dot-names stay hidden without -a, as in a terminal
+            return sorted({n for n in (f[len(folder):].split("/", 1)[0] for f in files
+                                       if f.startswith(folder)) if every or not n.startswith(".")})
+        folder = (target or "").rstrip("/") + "/" if target not in (None, ".", "./") else ""
+        if target and target in files:
+            io.print(target)
+        elif target and level(folder):
+            io.print("  ".join(level(folder)))
+        elif target and folder:
+            io.print(f"ls: cannot access '{target}': No such file or directory")
+            world.flags["_noop"] = True
+            base = target.split(":")[0]
+            if base in COMMON_IMAGES or any(i.startswith(base) for i in world.images):
+                io.print(c(f"({target} is a docker IMAGE, not a file — images are listed with: docker images)", "dim"))
         elif files:
-            io.print("  ".join(sorted(files)))
+            io.print("  ".join(level("")))
         else:
             io.print(c("(the host folder is empty — this mission's action happens elsewhere; `task` shows where)", "dim"))
     elif prog == "pwd":
@@ -8071,6 +8308,7 @@ def dispatch(world, line, io, mission):
         world.flags["_noop"] = True
         return True
     if not args:
+        world.flags["_noop"] = True             # an empty line changes nothing
         return True
     prog, rest = args[0], args[1:]
 
@@ -8250,7 +8488,7 @@ def run_mission(mission, profile, io=None):
         if assist_xp >= ASSIST_CAP:
             return
         assist_xp += ASSIST_COST
-        xp_earned = max(0, xp_earned - ASSIST_COST)
+        xp_earned -= ASSIST_COST           # charged now, floored at 0 only at the end
         world.flags["_assist_xp"] = assist_xp      # the prompt shows the tab
 
     w = menu_width()
@@ -8325,7 +8563,7 @@ def run_mission(mission, profile, io=None):
                 line = io.input(prompt)
             except (EOFError, KeyboardInterrupt):
                 io.print(c("\nleaving mission — progress in this mission isn't saved mid-way", "yellow"))
-                return False, xp_earned, hints_used
+                return False, max(0, xp_earned), hints_used
 
             line, raw_keys = edit_keys(line)
             if raw_keys:
@@ -8345,6 +8583,9 @@ def run_mission(mission, profile, io=None):
             if stripped.startswith("/") and stripped[1:].split(" ")[0] in META_COMMANDS:
                 stripped = stripped[1:].strip()
                 line = stripped
+            # Leaving is never case-sensitive, and `exit 3` is still exit.
+            if re.fullmatch(r"(?:quit|exit)(?:\s+\d+)?", stripped):
+                line = stripped.split()[0]
             if stripped == "task":
                 show_task(); continue
             if stripped == "learn" or stripped.startswith("learn "):
@@ -8436,7 +8677,7 @@ def run_mission(mission, profile, io=None):
                 pending = next((o for o in objectives if not o["done"]), None)
                 if pending:
                     hints_used += 1
-                    xp_earned = max(0, xp_earned - 5)
+                    xp_earned -= 5      # owed even before any XP is earned; floored at the end
                     io.print(c(f"💡 {pending['hint']}  (–5 XP)", "yellow"))
                 continue
             if stripped in ("demo", "demo!"):
@@ -8509,7 +8750,7 @@ def run_mission(mission, profile, io=None):
                 user_cmds += 1          # unrecognized/teach-only lines don't count as "moves"
             if not keep_playing:
                 io.print(c("left the mission — run it again anytime", "yellow"))
-                return False, xp_earned, hints_used
+                return False, max(0, xp_earned), hints_used
 
             check_objs()
 
@@ -8519,7 +8760,7 @@ def run_mission(mission, profile, io=None):
                 # the game for the answer isn't. The economy should say so — the
                 # scholar who never typed `hint` ends up ahead.
                 scholar = 5 if studied and hints_used == 0 else 0
-                xp_earned += bonus + scholar
+                xp_earned = max(0, xp_earned + bonus + scholar)
                 io.print("")
                 io.print(c("🏆 MISSION COMPLETE!", "green") + (c(f"  +{bonus} XP no-hint bonus!", "magenta") if bonus else ""))
                 if scholar:

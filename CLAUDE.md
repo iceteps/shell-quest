@@ -33,13 +33,21 @@ The third, for anything touching the map screen, the prompt or the menus:
 python tests/test_keys_and_commands.py
 ```
 
-**All three run in CI.** Note what the selftest does NOT prove: it only replays winning solutions, so it says a mission is *completable*, never that it is *pleasant*. Wrong commands, meta-commands and quitting are a separate pass — play the mission by hand before shipping it.
+The fourth, for anything touching a simulated tool's flags (kubectl, curl, the counter loops):
+
+```bash
+python tests/test_tool_flags.py
+```
+
+It replays a mission's first N solution lines, types one more, and checks the output and whether it was a move — the ALTERNATIVE spellings the solution never uses (`-f a -f b`, `-f folder/`, `{1..100}`, `curl -w '%{http_code}'`). Add a case for any flag you add.
+
+**All four run in CI.** Note what the selftest does NOT prove: it only replays winning solutions, so it says a mission is *completable*, never that it is *pleasant*. Wrong commands, meta-commands and quitting are a separate pass — play the mission by hand before shipping it.
 
 ## How the game works (design rules)
 
 - `engine.py` holds a `World` (containers, images, networks, host files, git state, and an optional `k8s` cluster with a real reconcile loop — deleting an owned pod respawns it) and simulates commands against it. Missions win by **checking world state, never by matching keystrokes** — any correct command route must win.
 - **The k8s world has two clocks.** Older missions settle instantly (apply → pods Running). A world with `flags["k8s_stepwise"]` (the deployment-strategy missions) runs a real controller: each kubectl command is one 5-second tick, pods go ContainerCreating → Running → probe → Ready → `minReadySeconds` → Available, and a rollout obeys `maxSurge`/`maxUnavailable` the way the Deployment controller does — because those missions are ABOUT what users see mid-rollout. Gate new time-dependent behaviour on that flag so the instant missions stay instant.
-- Engine-native commands: `docker` (incl. `docker compose`), `git`, `kubectl`, `minikube`. Helm/ansible/terraform/argocd/pika/aws live as **mission-local handlers** in their topic modules (`helm_release.py`, `ansible_ops.py`, `ansible_lab.py`, `terraform_infra.py`, `gitops_ci.py`, `rabbitmq_queue.py`, `aws_cloud.py`, `observability_lab.py`, `deploy_strategies.py`) per the promote-only-when-2+-missions-need-it rule.
+- Engine-native commands: `docker` (incl. `docker compose`), `git`, `kubectl`, `minikube`. Helm/ansible/terraform/argocd/pika/aws live as **mission-local handlers** in their topic modules (`helm_release.py`, `ansible_ops.py`, `ansible_lab.py`, `terraform_infra.py`, `gitops_ci.py`, `rabbitmq_queue.py`, `aws_cloud.py`, `observability_lab.py`, `deploy_strategies.py`) per the promote-only-when-2+-missions-need-it rule. `minikube addons` and `minikube ip` are engine-native (every k8s mission's `get ingress` already told players to enable the add-on, so the answer has to be true everywhere); Ingress *routing* — Host header, canary weight, canary-by-header — is mission-local to strat-04 (`_ingress_pick`).
 - Missions are dicts: `world` (starting state — `files`, and `flags` for state a previous mission left behind), `objectives` (each: `desc`, `xp`, `hint`, `check(world)` lambda), `solution` (proves completability — mandatory; it also powers `demo`), optional `handlers` (regex → function, for behavior the engine doesn't simulate natively; they run BEFORE generic dispatch and can override anything), and optional UI hooks `prompt(world)`, `help_fn(io)` and `complete(world, text)` — a mission with its own shell draws its own prompt, prints its own manual and offers its own Tab-completion.
 - Hints cost 5 XP; finishing hint-free earns +10. Keep XP values in the ranges the existing missions use.
 - Every mission has a **`teach` list** — one micro-lesson string per objective (same order). It prints the moment that objective completes and again in the end-of-mission recap. The selftest's lint **fails** if lengths don't match. Write the *transferable concept*, not a restatement of the desc.
@@ -133,13 +141,13 @@ Everything about the map screen is invisible to the other two suites, because it
 
 ## Adding quiz questions
 
-`quiz/quiz.py` → `QUESTIONS` list at the top. Two formats: multiple-choice (`options` + `answer` index) or type-the-command (`accept` = list of accepted commands). A command answer is graded by SHAPE, not by string: the command head and positional words in order, flag/value pairs as an unordered set (`--k=v` = `--k v`, `deploy` = `deployment`, `svc` = `service`), so a student may order flags freely but can never move a value onto the wrong flag. `quest.lint_quiz` proves both halves on every question: permuted flag/value units must pass, swapped values must fail. Options are shuffled at runtime — never encode "the answer is always b". Add the topic to `TOPIC_NAMES` if it's new.
+`quiz/quiz.py` → `QUESTIONS` list at the top. Two formats: multiple-choice (`options` + `answer` index) or type-the-command (`accept` = list of accepted commands). A command answer is graded by SHAPE, not by string: the command head and positional words in order, flag/value pairs as an unordered set (`--k=v` = `--k v`, `deploy` = `deployment`, `svc` = `service`), so a student may order flags freely but can never move a value onto the wrong flag. `quest.lint_quiz` proves both halves on every question: permuted flag/value units must pass, swapped values must fail. Options are shuffled at runtime — never encode "the answer is always b". A question may carry `why` (the reasoning, printed after the answer either way) and `scenario: True` (`--scenarios` plays only those). Scenario questions rehearse a graded written question with a DIFFERENT situation and the same reasoning — the repo is public, so it never carries the real answers; give distractors the right strategy with the wrong reason, and keep the correct option from being the longest (`lint_quiz` fails it). Change the situation's CONSTRAINT, not just its nouns, and never list exactly what the graded question asks for. Add the topic to `TOPIC_NAMES` if it's new.
 
 ## When the course advances
 
 When a new class/topic appears in the course (upstream: `yfreifeld/devops-course`), extend BOTH games in one commit: new mission(s) if the topic is hands-on simulatable, plus quiz questions for the topic. Companion study notes live at https://github.com/iceteps/devops-study-vault — each mission's `vault_note` field names its note; keep them consistent.
 
-Adding a topic also touches three things that silently go stale: `TOPICS`/`ALL_MISSIONS` order in `missions/__init__.py` (it drives both the map's numbering and "next up"), the `CATCHUP_ROUTE` table in `quest.py` (the ordered path for a student returning after missed classes — topic, note, and which REAL graded assignment it prepares for), and the README's mission table, which is numbered. Current state: **36 missions, 178 quiz questions**.
+Adding a topic also touches three things that silently go stale: `TOPICS`/`ALL_MISSIONS` order in `missions/__init__.py` (it drives both the map's numbering and "next up"), the `CATCHUP_ROUTE` table in `quest.py` (the ordered path for a student returning after missed classes — topic, note, and which REAL graded assignment it prepares for), and the README's mission table, which is numbered. Current state: **37 missions, 185 quiz questions**.
 
 ## Repo hygiene
 

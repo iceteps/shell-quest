@@ -364,6 +364,14 @@ widest = max(lines, key=disp_width) if lines else ""
 check("repaint fits the new width", disp_width(widest) <= 110,
       f"widest {disp_width(widest)}: " + repr(widest[:130]))
 
+# Narrow is where the chrome breaks: the scroll footer once ran to 83 columns.
+t.size(60, 30)
+screen = t.read(1.2)
+lines = [line.rstrip("\r") for line in screen.split("\n") if line.strip()]
+widest = max(lines, key=disp_width) if lines else ""
+check("a 60-column window gets nothing wider", lines and disp_width(widest) <= 60,
+      f"widest {disp_width(widest)}: " + repr(widest[:130]))
+
 t.send("/quit\n")
 screen = t.read(1.0)
 check("/quit leaves the game", "See you" in screen, screen[-200:])
