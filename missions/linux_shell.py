@@ -1299,6 +1299,7 @@ def run_script(world, io, path, explicit=False, shown=None, script_args=()):
     """Run a shell script: its lines, through this same shell."""
     shown = shown or path
     if not isfile(world, path):
+        world.flags["_noop"] = True
         return fail(f"bash: {shown}: No such file or directory", 127)
     if not explicit and not (mode_of(world, path) & 0o111):
         world.flags["_noop"] = True
@@ -1347,6 +1348,7 @@ def run_cmd(world, io, argv, stdin=None, tty=True):
     if prog == "sudo":
         args = [a for a in args if a not in ("-E", "-H", "-i", "-s", "--")]
         if not args:
+            world.flags["_noop"] = True
             return fail("usage: sudo [-E] [-H] command [args]", 1)
         io.print(c("(you're already root here, so sudo changes nothing — running it anyway. "
                    "On your own box it's what stands between a typo and a broken system)", "dim"))
@@ -2302,8 +2304,27 @@ def _exec_pipeline(world, io, stages, background, pipe_ops=()):
         argv, redirs, syn = expand_argv(world, words, io)
         if syn:
             io.print(syn)
+            world.flags["_noop"] = True
             return 2
         if not argv:
+            # `> f` with no command still opens f: created, or emptied. `2>&1`
+            # alone opens nothing, so nothing happened.
+            for op, target in redirs:
+                if op == "<" and not isfile(world, abspath(world, target)):
+                    io.print(f"bash: {target}: No such file or directory")
+                    world.flags["_noop"] = True
+                    return 1
+            opened = [(op, t) for op, t in redirs
+                      if op in (">", ">>") or re.fullmatch(r"\d>>?", op)]
+            for op, target in opened:
+                if target not in ("/dev/null", "/dev/zero"):
+                    err = write_file(world, abspath(world, target), "", append=op.endswith(">>"))
+                    if err:
+                        io.print(re.sub(r"bash: \S+:", f"bash: {target}:", err))
+                        world.flags["_noop"] = True
+                        return 1
+            if not opened:
+                world.flags["_noop"] = True
             continue
         stdin = piped
         for op, target in redirs:

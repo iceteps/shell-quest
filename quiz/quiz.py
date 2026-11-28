@@ -717,6 +717,11 @@ def _shape(toks, valued):
     return pos, sorted(flags)
 
 
+# Flags a tool collects rather than overrides: `git commit -m a -m b` is two paragraphs.
+REPEATABLE = {"-m", "-e", "--env", "--set", "-f", "--filename", "-H", "--header", "-v",
+              "--volume", "-p", "--publish", "--from-literal", "--from-file", "-i"}
+
+
 def same_command(reply, accepted):
     """The command head and positional words keep their accepted order; each
     flag stays glued to its value, and those units may come in any order. So
@@ -725,8 +730,12 @@ def same_command(reply, accepted):
     r, a = command_tokens(reply), command_tokens(accepted)
     if not a or any(_SHELL_META.search(t) for t in r):
         return False
-    if r[:len(a)] == a:                     # accepted command + trailing words
-        return True
+    if r[:len(a)] == a:                     # accepted command + trailing words —
+        # unless a trailing word sets a flag again: the LAST value is the one
+        # the tool uses, so `--replicas=3 --replicas=4` asked for 4.
+        set_flags = {t.split("=", 1)[0] for t in a if t.startswith("-")} - REPEATABLE
+        if not any(t.split("=", 1)[0] in set_flags for t in r[len(a):] if t.startswith("-")):
+            return True
     valued = {t for k, t in enumerate(a) if _takes_value(a, k)}
     return _shape(r, valued) == _shape(a, valued)
 
@@ -747,7 +756,7 @@ def grade_text(reply, accept, command):
         if command:
             if _SHELL_META.search(r):          # a command must not smuggle a second one
                 continue
-            if r.startswith(a + " ") or same_command(r, a):
+            if same_command(r, a):             # accepted + trailing words is in there too
                 return True
         elif re.search(rf"(?<!\w){re.escape(a)}(?!\w)", r):
             return True

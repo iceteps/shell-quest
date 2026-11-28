@@ -27,9 +27,11 @@ import random
 import re
 import shlex
 from collections import Counter
+from email.utils import formatdate
 
 from engine import (MINIKUBE_IP, _cluster_http, _endpoints_for, _k8s_tick, _mark_edited,
-                    _pod_ready, _resolve_in_cluster, _serve, _service_request, _svc_selector,
+                    _pod_ready, _resolve_in_cluster, _serve, _service_request, _svc_ip,
+                    _svc_selector,
                     _yaml_block, _yaml_scalar, c)
 from missions.linux_shell import collate
 from missions.gitops_ci import _cat, _sed
@@ -170,6 +172,149 @@ def _url_host(text):
     return "web"
 
 
+def _curl_args(text):
+    """The tokens of the one `curl` in a line, cut at the first shell operator."""
+    text = re.sub(r"\$\(\s*minikube\s+ip\s*\)|`\s*minikube\s+ip\s*`", MINIKUBE_IP, text)
+    after = re.split(r"\bcurl\s+", text, maxsplit=1)[-1]
+    try:
+        toks = shlex.split(after)
+    except ValueError:
+        toks = after.split()
+    for i, t in enumerate(toks):
+        if t in ("||", "&&", ";", "|") or t.endswith(";"):
+            return toks[:i] + ([t[:-1]] if t.endswith(";") and len(t) > 1 else [])
+    return toks
+
+
+def _curl_shape(text):
+    """The flags that decide what curl PRINTS: -i (headers too), -I (headers
+    only), -v (the conversation, on stderr), -w FORMAT, -o PATH. Bundled
+    (`-sv`, `-so /dev/null`) and attached (`-w%{http_code}`) forms count."""
+    toks = _curl_args(text)
+    shape = {"i": False, "I": False, "v": False, "w": None, "o": None}
+    longs = {"--include": "i", "--head": "I", "--verbose": "v"}
+    i = 0
+    while i < len(toks):
+        t, nxt = toks[i], (toks[i + 1] if i + 1 < len(toks) else "")
+        if t in longs:
+            shape[longs[t]] = True
+        elif t in ("--write-out", "--output"):
+            shape[t[2]], i = nxt, i + 1
+        elif t.startswith(("--write-out=", "--output=")):
+            shape[t[2]] = t.split("=", 1)[1]
+        elif re.fullmatch(r"-[A-Za-z].*", t) and not t.startswith("--"):
+            for j, ch in enumerate(t[1:], 1):
+                if ch in "iIv":
+                    shape[ch] = True
+                elif ch in _CURL_VALUE_SHORT:
+                    val = t[j + 1:] or nxt
+                    if ch in "wo":
+                        shape[ch] = val
+                    if not t[j + 1:]:
+                        i += 1
+                    break
+        i += 1
+    return shape
+
+
+REASON = {200: "OK", 404: "Not Found", 503: "Service Temporarily Unavailable"}
+WRITE_OUT = ("http_code", "response_code", "remote_ip", "remote_port", "size_download",
+             "content_type", "url_effective", "time_total", "num_connects")
+
+
+def _write_out(fmt, vals):
+    """curl's -w: %{variable} filled in, \\n and \\t turned into the characters.
+    (stdout text, warnings for stderr) — an unknown variable prints empty."""
+    bad = []
+
+    def var(m):
+        if m.group(1) in vals:
+            return str(vals[m.group(1)])
+        bad.append(f"curl: unknown --write-out variable: '{m.group(1)}'")
+        return ""
+    out = re.sub(r"%%|%\{(\w+)\}", lambda m: "%" if m.group(0) == "%%" else var(m), fmt)
+    return out.replace("\\n", "\n").replace("\\t", "\t").replace("\\r", "\r"), bad
+
+
+def _sent_headers(text):
+    """The -H headers exactly as typed — `-v` echoes them verbatim; only rule
+    matching (`_curl_parts`) lower-cases them."""
+    toks, out = _curl_args(text), []
+    for i, t in enumerate(toks):
+        if t in ("-H", "--header") and i + 1 < len(toks):
+            out.append(toks[i + 1])
+        elif t.startswith("-H") and len(t) > 2:
+            out.append(t[2:])
+    return [h for h in out if ":" in h]
+
+
+def _curl_render(text, status, body, host, ip, ctype):
+    """One response as curl prints it: (stdout, stderr before it, stderr after
+    it). `status` 0 means no response at all — only -w has anything to say then
+    (http_code 000)."""
+    shape = _curl_shape(text)
+    out, err, after = "", [], []
+    head = [] if not status else [
+        f"HTTP/1.1 {status} {REASON.get(status, '')}".rstrip(),
+        f"Date: {formatdate(usegmt=True)}", f"Content-Type: {ctype}",
+        f"Content-Length: {len(body.encode())}", "Connection: keep-alive"]
+    if status and shape["v"]:
+        typed = _sent_headers(text)
+        own = next((h for h in typed if h.split(":", 1)[0].strip().lower() == "host"), None)
+        host_line = "> " + (own.strip() if own else f"Host: {host}")
+        extra = ["> " + h.strip() for h in typed if h is not own]
+        err += ([f"*   Trying {ip}:80...", f"* Connected to {host} ({ip}) port 80",
+                 f"> {'HEAD' if shape['I'] else 'GET'} / HTTP/1.1", host_line,
+                 "> User-Agent: curl/8.11.1", "> Accept: */*"] + extra + [">"]
+                + [f"< {h}" for h in head] + ["<"])
+    if shape["o"] is None:              # -o takes everything curl would print, headers too
+        if status and (shape["i"] or shape["I"]):
+            out += "\n".join(head) + "\n\n"
+        if status and not shape["I"]:
+            out += body
+    if status and shape["v"]:
+        after.append(f"* Connection #0 to host {host} left intact")
+    if shape["w"] is not None:
+        vals = {"http_code": f"{status:03d}", "response_code": f"{status:03d}",
+                "remote_ip": ip if status else "", "remote_port": 80 if status else 0,
+                "size_download": 0 if shape["I"] or not status else len(body.encode()),
+                "content_type": ctype if status else "", "url_effective": f"http://{host}/",
+                "time_total": "0.003121" if status else "1.001523", "num_connects": int(bool(status))}
+        written, bad = _write_out(shape["w"], vals)
+        out += written
+        after += bad
+    return out, err, after
+
+
+def _curl_show(io, text, status, body, host, ip, ctype):
+    """Print one curl at the prompt: stderr's opening, the stream, stderr's close."""
+    out, before, after = _curl_render(text, status, body, host, ip, ctype)
+    for line in before:
+        io.print(line)
+    _print_stream(io, out)
+    for line in after:
+        io.print(line)
+
+
+def _print_warnings(io, warned):
+    """A loop's stderr warnings skip the pipe: the real terminal shows one per
+    request; here each distinct one is shown once."""
+    for line in sorted(warned):
+        io.print(line)
+
+
+def _print_stream(io, out):
+    """stdout the way a terminal shows it: one trailing newline is the line end."""
+    if out:
+        for line in (out[:-1] if out.endswith("\n") else out).split("\n"):
+            io.print(line)
+
+
+def _stream_lines(stream):
+    """The lines `sort | uniq -c` sees in a stream — the last one even without a newline."""
+    return (stream[:-1] if stream.endswith("\n") else stream).split("\n") if stream else []
+
+
 def _one(world, host, ns):
     """One request from the user pod: the page text, or None for a FAIL."""
     hit = _resolve_in_cluster(world, host, ns)
@@ -236,22 +381,41 @@ def _loop(world, m, io):
     _record(world, "loop", host, ns, got, fail, mid)
 
 
-_COUNT = r"for\s+i\s+in\s+\$\(seq\s+1\s+(\d+)\);\s*do\s+curl\s+(?:-\S+\s+)*(\S+?);\s*done\s*\|\s*sort\s*\|\s*uniq\s+-c"
+# `$(seq 1 100)`, `$(seq 100)` and `{1..100}` are the same hundred iterations.
+_FOR = (r"for\s+\w+\s+in\s+(?:\$\(\s*seq\s+(?:(?P<a>\d+)\s+)?(?P<z>\d+)\s*\)"
+        r"|\{(?P<ba>\d+)\.\.(?P<bz>\d+)\})\s*;\s*do\s+")
+_COUNT = (_FOR + r"""(?P<cmd>curl\s+(?:'[^']*'|"[^"]*"|[^;|&'"])+?);\s*done"""
+          r"\s*\|\s*sort\s*\|\s*uniq\s+-c")
+
+
+def _iterations(m):
+    """How many times the loop body runs: seq counts up only, a brace either way."""
+    if m.group("z") is not None:
+        return max(0, int(m.group("z")) - int(m.group("a") or 1) + 1)
+    return abs(int(m.group("bz")) - int(m.group("ba"))) + 1
+
+
+def _sample(io, m):
+    """The loop's request count, capped — with a note when the cap bites."""
+    asked = _iterations(m)
+    total = min(asked, MAX_LOOP)
+    if total < asked:
+        io.print(c(f"(a sample of {MAX_LOOP} requests stands in for {asked} — the real loop "
+                   "would just take longer)", "dim"))
+    return total
 
 
 def _count(world, m, io):
     """`for i in $(seq 1 100); do curl -s http://web; done | sort | uniq -c` — the
     assignment's split counter. Instant: no cluster time passes in a hundred
     sub-second requests."""
-    host = _url_host(m.group(2))
+    text = m.group("cmd")
+    host = _url_host(text)
     ns = _user_ns(world)
     if ns is None:
         return _no_user(world, io, host)
-    total = min(int(m.group(1)), MAX_LOOP)
-    if total < int(m.group(1)):
-        io.print(c(f"(a sample of {MAX_LOOP} requests stands in for {m.group(1)} — the real loop "
-                   "would just take longer)", "dim"))
-    got, fail = Counter(), 0
+    total = _sample(io, m)
+    got, fail, stream, warned = Counter(), 0, "", set()
     mid = _rolling(world)
     for _ in range(total):
         page = _one(world, host, ns)
@@ -259,9 +423,19 @@ def _count(world, m, io):
             fail += 1
         else:
             got[page] += 1
-    for version in sorted(got):
-        io.print(f"{got[version]:>7} {version}")
-    if fail:
+        out, _before, after = _curl_render(text, 200 if page is not None else 0,
+                                           (page or "") + "\n", host,
+                                           _pod_side_ip(world, host, ns), "text/plain; charset=utf-8")
+        stream += out
+        warned.update(e for e in after if e.startswith("curl:"))
+    _print_warnings(io, warned)
+    lines = Counter(_stream_lines(stream))
+    for line in sorted(lines, key=collate):
+        io.print(f"{lines[line]:>7} {line}")
+    if _curl_shape(text)["v"]:
+        io.print(c("(-v writes to stderr, and a pipe only carries stdout — on a real terminal that "
+                   "conversation would scroll past once per request, outside the count.)", "dim"))
+    if fail and _curl_shape(text)["w"] is None:
         io.print(c(f"(the counts add up to {total - fail}, not {total}: `curl -s` prints NOTHING "
                    f"for a failed request, so the {fail} missing lines ARE the failures.)", "dim"))
     _record(world, "count", host, ns, got, fail, mid)
@@ -276,12 +450,46 @@ def _curl(world, m, io):
         return _no_user(world, io, host)
     page = _one(world, host, ns)
     if page is None:
-        _cluster_http(world, io, f"http://{host}", ns)
-    else:
-        io.print(page)
+        _cluster_http(world, _Silenced(io) if _silent(m.group(0)) else io, f"http://{host}", ns)
+    _curl_show(io, m.group(0), 200 if page is not None else 0, (page or "") + "\n",
+               host, _pod_side_ip(world, host, ns), "text/plain; charset=utf-8")
+    _saved_note(io, m.group(0), page is not None, "the user pod's own filesystem")
     _record(world, "curl", host, ns, Counter({page: 1}) if page is not None else Counter(),
             int(page is None), _rolling(world))
     world.flags["_noop"] = True
+
+
+def _silent(text):
+    """-s without -S: curl keeps its own error messages to itself."""
+    flags = "".join(t[1:] for t in _curl_args(text) if re.fullmatch(r"-[A-Za-z]+", t))
+    return "s" in flags and "S" not in flags
+
+
+class _Silenced:
+    """An io that swallows curl's own `curl: (N) …` lines and keeps the rest."""
+
+    def __init__(self, io):
+        self._io = io
+
+    def print(self, *args):
+        if not str(args[0] if args else "").startswith("curl: ("):
+            self._io.print(*args)
+
+
+def _pod_side_ip(world, host, ns):
+    """The address a cluster-DNS name resolved to, for -v and %{remote_ip}."""
+    hit = _resolve_in_cluster(world, host, ns)
+    if hit and hit[0] == "service":
+        return world.k8s["services"][hit[1]].get("clusterIP") or _svc_ip(hit[1])
+    return host
+
+
+def _saved_note(io, text, answered, where):
+    """-o FILE: the body went to a file, not the screen — say where it lives."""
+    path = _curl_shape(text)["o"]
+    if answered and path and path != "/dev/null":
+        io.print(c(f"(the page went into {path} in {where}, not onto the screen — this world "
+                   "keeps no copy; -o /dev/null is the usual way to throw a body away)", "dim"))
 
 
 def _sed_range(world, m, io):
@@ -978,16 +1186,16 @@ def _ingress_pick(w, host, headers):
 
 
 def _ingress_get(w, host, headers):
-    """One request to the node IP on port 80: (body, version or None)."""
+    """One request to the node IP on port 80: (body, version or None, status)."""
     svc = _ingress_pick(w, host, headers)
     if svc is None:
-        return NGINX_404, None
+        return NGINX_404, None, 404
     if svc not in w.k8s["services"]:
-        return NGINX_503, None
+        return NGINX_503, None, 503
     page, _why, _pod = _service_request(w, svc)
     if page is None:
-        return NGINX_503, None
-    return page.strip(), page.strip()
+        return NGINX_503, None, 503
+    return page.strip(), page.strip(), 200
 
 
 def _curl_parts(text):
@@ -1007,7 +1215,7 @@ def _curl_parts(text):
         elif skip == "--resolve":
             parts = t.split(":")
             if len(parts) == 3:
-                resolve[parts[0]] = parts[2]
+                resolve[parts[0].lower()] = parts[2]
         if skip:
             skip = None
         elif t.startswith("-H") and len(t) > 2 and ":" in t:     # -H"Host: web.local"
@@ -1018,8 +1226,10 @@ def _curl_parts(text):
         elif not t.startswith("-") and target is None:
             target = t
     url = re.sub(r"^\w+://", "", target or "")
-    name = re.split(r"[/:?]", url, maxsplit=1)[0]
+    name = re.split(r"[/:?]", url, maxsplit=1)[0].lower()
     headers.setdefault("host", name)
+    # Host names are case-blind, and ingress-nginx matches the rule without the :port.
+    headers["host"] = re.sub(r":\d+$", "", headers["host"]).lower()
     return resolve.get(name, name), headers, "-s" in toks or any(
         re.fullmatch(r"-[A-Za-z]*s[A-Za-z]*", t) for t in toks)
 
@@ -1075,8 +1285,10 @@ def _ing_curl(world, m, io):
     hit = _from_host(world, io, text, _curl_parts(text)[2])
     if hit is None:
         return _miss_hint(world, io, text)
-    body, version = hit
-    io.print(body)
+    body, version, status = hit
+    _curl_show(io, text, status, body + "\n", MINIKUBE_IP, MINIKUBE_IP,
+               "text/html" if version is None else "text/plain; charset=utf-8")
+    _saved_note(io, text, True, "your machine")
     if version is None and _curl_parts(text)[1]["host"] != "web.local":
         io.print(c("(ingress-nginx picks a site by the Host header. A bare IP matches no rule, so "
                    "the default backend answers 404 — add -H \"Host: web.local\".)", "dim"))
@@ -1085,28 +1297,27 @@ def _ing_curl(world, m, io):
     world.flags["_noop"] = True
 
 
-_ING_COUNT = (r"for\s+i\s+in\s+\$\(seq\s+1\s+(\d+)\);\s*do\s+(curl\s+.+?);\s*done"
-              r"\s*\|\s*sort\s*\|\s*uniq\s+-c")
-
-
 def _ing_count(world, m, io):
     """The 100-request counter, pointed at the node: what `sort | uniq -c` makes
     of every line the responses printed — so a 404 page counts its own lines."""
-    total, text = min(int(m.group(1)), MAX_LOOP), m.group(2)
-    if total < int(m.group(1)):
-        io.print(c(f"(a sample of {MAX_LOOP} requests stands in for {m.group(1)} — the real loop "
-                   "would just take longer)", "dim"))
-    lines, got, fail = Counter(), Counter(), 0
+    text = m.group("cmd")
+    total = _sample(io, m)
+    got, fail, stream, warned = Counter(), 0, "", set()
     for _ in range(total):
         hit = _from_host(world, io, text, True)
         if hit is None:
             return _miss_hint(world, io, text)
-        body, version = hit
-        lines.update(body.split("\n"))
+        body, version, status = hit
+        out, _before, after = _curl_render(text, status, body + "\n", MINIKUBE_IP, MINIKUBE_IP,
+                                           "text/html" if version is None else "text/plain; charset=utf-8")
+        stream += out
+        warned.update(e for e in after if e.startswith("curl:"))
         if version:
             got[version] += 1
         else:
             fail += 1
+    _print_warnings(io, warned)
+    lines = Counter(_stream_lines(stream))
     for line in sorted(lines, key=collate):
         io.print(f"{lines[line]:>7} {line}")
     rule = _canary_rule(world)
@@ -1166,7 +1377,7 @@ def _annotate_ingress(world, m, io):
 
 INGRESS_HANDLERS = [
     (r"kubectl\s+annotate\s+(?:ingress(?:es)?|ing)(?:/|\s+)\S+.*", _annotate_ingress),
-    (_ING_COUNT, _ing_count),
+    (_COUNT, _ing_count),
     (r"curl\s+.+", _ing_curl),
 ] + HANDLERS
 

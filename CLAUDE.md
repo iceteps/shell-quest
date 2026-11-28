@@ -33,7 +33,15 @@ The third, for anything touching the map screen, the prompt or the menus:
 python tests/test_keys_and_commands.py
 ```
 
-**All three run in CI.** Note what the selftest does NOT prove: it only replays winning solutions, so it says a mission is *completable*, never that it is *pleasant*. Wrong commands, meta-commands and quitting are a separate pass — play the mission by hand before shipping it.
+The fourth, for anything touching a simulated tool's flags (kubectl, curl, the counter loops):
+
+```bash
+python tests/test_tool_flags.py
+```
+
+It replays a mission's first N solution lines, types one more, and checks the output and whether it was a move — the ALTERNATIVE spellings the solution never uses (`-f a -f b`, `-f folder/`, `{1..100}`, `curl -w '%{http_code}'`). Add a case for any flag you add.
+
+**All four run in CI.** Note what the selftest does NOT prove: it only replays winning solutions, so it says a mission is *completable*, never that it is *pleasant*. Wrong commands, meta-commands and quitting are a separate pass — play the mission by hand before shipping it.
 
 ## How the game works (design rules)
 

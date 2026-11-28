@@ -74,3 +74,38 @@ Reversals are struck through with the reason, never deleted.
 - **A canary Service with no endpoints falls back to the main backend, not 503.** Why:
   that is ingress-nginx's balancer behaviour; scaling a canary to 0 must abort it, not
   break the site. Not verified against a live cluster in this session.
+
+## 2026-11-28 — tool flags the solutions never use
+- **`kubectl apply|delete -f .` reads only the current folder; `-R` descends.** Why:
+  that is kubectl's rule, and the old "every YAML anywhere" made `-f .` in strat missions
+  silently apply task folders the student never pointed at. No mission solution relied on
+  the recursive behaviour (selftest unchanged). Binds: engine `_manifest_files`.
+- **`delete -f missing.yaml` errors instead of skipping.** Why: kubectl does; a silent
+  no-op teaches that the file was deleted from the cluster. Binds: `_manifest_files`.
+- **curl's output flags (-i -I -v -w -o) are rendered in ONE place, `_curl_render`, for
+  both the in-pod and the from-host curl, and counter loops count the RENDERED stream.**
+  Why: `-o /dev/null -w '%{http_code}\n'` is how people actually count status codes, and
+  `sort | uniq -c` must see exactly the bytes curl would print. In a loop, `-v` chatter
+  and write-out warnings go to stderr, which the pipe does not carry: -v is noted, each
+  distinct warning is printed once. Binds: `deploy_strategies._curl_render`, `_count`,
+  `_ing_count`.
+- **A fourth CI suite, `tests/test_tool_flags.py`.** Why: the selftest replays one route;
+  alternative spellings of the same command had no test at all. Proven by re-injecting
+  three regressions (brace loop, Host normalising, -w), each caught.
+
+## 2026-11-28 — play-test fixes
+- **Hint and Tab-assist costs are charged in full and floored at 0 only at mission end.**
+  Why: clamping per charge made every hint free until XP was earned (a play-test bought
+  three hints for 0). Binds: engine `run_mission` (hint, `charge_assist`, end and quit
+  returns); `tests/test_tool_flags.py hint_first_costs`.
+- **Host `ls` shows one level of the flat `world.files` keys (`bonus`, then `ls bonus`).**
+  Why: it is what a terminal shows, and `ls dir` failing on a folder `cat` could read
+  was a dead end. Binds: engine host `ls`.
+- **A distro image with no command runs its default shell (`SHELL_CMD_IMAGES`).** Why:
+  `docker run -it ubuntu` is the commonest real form and exited at once. Binds: engine
+  `_docker_run`.
+- **`kubectl delete --all / -l` is simulated for pods only; other kinds say so (no-op).**
+  Why: pods are where the course uses it; faking it for every kind would be guesswork.
+- **Quiz: a trailing word that sets an accepted flag again fails the answer.** Why: the
+  tool takes the last value, so `--replicas=3 --replicas=4` asked for 4. Other trailing
+  words still pass ("extra flags welcome"). Binds: `quiz.same_command`.

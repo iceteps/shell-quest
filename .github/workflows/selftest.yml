@@ -29,3 +29,9 @@ jobs:
       # This makes a pty and drives the game through it.
       - name: keys, slash commands, scrolling and resize
         run: python tests/test_keys_and_commands.py
+
+      # The selftest replays one winning route. This types the other ways a
+      # student writes the same thing: two -f flags, a folder, {1..100},
+      # curl -i/-v/-w/-o — and checks what the tool printed.
+      - name: the simulated tools' flags
+        run: python tests/test_tool_flags.py

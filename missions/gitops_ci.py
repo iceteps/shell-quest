@@ -727,7 +727,7 @@ MISSIONS = [
         ],
         "objectives": [
             {"desc": "Read the pipeline you are about to trust — all of ci.yaml", "xp": 10,
-             "hint": "cat .github/workflows/ci.yaml — every line. `ls` shows the paths.",
+             "hint": "cat .github/workflows/ci.yaml — every line. `ls -a` shows the hidden .github folder, `ls .github/workflows` what is in it.",
              "check": lambda w: CI_PATH in w.flags.get("read", set())},
             {"desc": "Get the DockerHub token out of the YAML and behind a GitHub Secret", "xp": 20,
              "hint": ("grep -n dckr_pat .github/workflows/ci.yaml finds it. Then: "

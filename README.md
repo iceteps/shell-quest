@@ -334,6 +334,7 @@ Every mission ships with a solution script. This proves all of them are completa
 python3 quest.py --selftest                  # every mission is completable
 python3 tests/test_shell_vs_bash.py          # the Linux shell agrees with real bash
 python3 tests/test_keys_and_commands.py      # the map screen, driven through a real pty
+python3 tests/test_tool_flags.py             # the other ways to type the same command
 ```
 
 The third one makes a terminal (`pty.fork`) and plays the game through it: keys
@@ -341,7 +342,9 @@ that act without Enter, escape sequences that must not arrive as text, `/command
 the Codex browser, reflow on resize, and no line ever wider than the window. It
 brings its own throwaway study vault, and it parks your `progress.json` and
 `quest.config.json` and puts both back afterwards — a test must never cost you
-your save file. All three run in CI, and `main` requires them green.
+your save file. The fourth types what the solutions never do — `-f a -f b`, a folder,
+`{1..100}`, `curl -w '%{http_code}'` — and checks what the tool printed. All four run
+in CI, and `main` requires them green.
 
 ## Also in this repo: ⚡ the quick quiz
 
@@ -377,17 +380,19 @@ This repo is built to be forked by classmates:
    - `vault_note` — the study note this mission pairs with, so `learn` finds it
    - optional `handlers` — regex-triggered custom responses for anything the engine
      doesn't simulate natively
-4. Run the three suites before you PR — all three are the CI, and `main` won't
+4. Run the four suites before you PR — all four are the CI, and `main` won't
    take a merge without them green:
 
    ```bash
    python quest.py --selftest
    python tests/test_shell_vs_bash.py
    python tests/test_keys_and_commands.py
+   python tests/test_tool_flags.py
    ```
 
    Touched the Linux shell? Add your case to `CASES` in the bash test. Touched a
-   menu, a key or a prompt? Add a check to the keys test.
+   menu, a key or a prompt? Add a check to the keys test. Touched a tool's flags?
+   Add a case to the tool-flags test.
 
 **Roadmap ideas (PRs welcome):** a timed "incident mode", multi-mission
 campaigns (SkyWatch end-to-end), a shared hall-of-fame file.
