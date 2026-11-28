@@ -33,10 +33,10 @@ whatever window you're in:
   🗡️  learn DevOps by typing the real commands
   💭 If it isn't in version control, it doesn't exist.
 ───────────────────────────────────────────────────────────────────────
-  reader · Level 2 Tinkerer · 140 XP · 2/36 missions
+  reader · Level 2 Tinkerer · 140 XP · 2/37 missions
   🖥️  real-machine tips: Linux (fedora-family)
 
-🗺️  MISSION MAP ────────────────────────────────────────── 2/36 complete
+🗺️  MISSION MAP ────────────────────────────────────────── 2/37 complete
 
 🐧 Linux ────────────────────────────────────────────────────────── 2/4
    ✅ 1. First Contact 🐧 — files, trees and permissions · · best 95 XP
@@ -263,7 +263,7 @@ python quest.py --sync-vault    # re-render that note right now
 
 ## Missions
 
-36 of them, in course order. The numbers match the mission map in the game.
+37 of them, in course order. The numbers match the mission map in the game.
 
 | # | mission | trains |
 |---|---|---|
@@ -301,12 +301,13 @@ python quest.py --sync-vault    # re-render that note right now
 | 🚦 32 | Rolling Update 🔄 | **the class-14 Deployment Strategies assignment, task 1**: a user loop against the Service, `maxSurge`/`maxUnavailable` in three settings, two ReplicaSets mid-roll, `rollout history` and `undo` |
 | 🚦 33 | Broken Release 🧯 | **tasks 2–3**: a broken v3 that fools Kubernetes without a readiness probe, the probe that stalls it (`ProgressDeadlineExceeded`, no automatic rollback), Recreate and its measured downtime |
 | 🚦 34 | Blue/Green & Canary 🔵🟢 | **tasks 4–5**: two Deployments behind one Service, a preview Service, `kubectl patch` to flip and flip back, a 9:1 canary promoted by scaling, aborting a bad canary |
-| 🛰️ 35 | **THE CAMPAIGN** | the whole course in one run: terraform → ansible → kubectl → helm → argocd → weather through the queue → destroy |
-| 🛰️ 36 | Eyes on the Sky 📊 | capstone part 4: CRDs `--server-side`, `helm install --skip-crds`, a RabbitMQ ServiceMonitor on 15692, Grafana on a NodePort |
+| 🚦 35 | Ingress Canary 🎯 | **the bonus, option A**: minikube's ingress add-on, a canary Ingress at `canary-weight: "10"` measured with `curl -H "Host: web.local"`, a weight that ignores pod counts, then `canary-by-header` routing |
+| 🛰️ 36 | **THE CAMPAIGN** | the whole course in one run: terraform → ansible → kubectl → helm → argocd → weather through the queue → destroy |
+| 🛰️ 37 | Eyes on the Sky 📊 | capstone part 4: CRDs `--server-side`, `helm install --skip-crds`, a RabbitMQ ServiceMonitor on 15692, Grafana on a NodePort |
 
-Missions 1–4, 8, 12, 13, 14, 16, 17, 19, 22–24, 27 and 32–34 mirror the course's
+Missions 1–4, 8, 12, 13, 14, 16, 17, 19, 22–24, 27 and 32–35 mirror the course's
 actual graded assignments and labs — beat them here first, then do the real thing
-with confidence. Missions 35–36 are the capstone dress rehearsal: don't touch them
+with confidence. Missions 36–37 are the capstone dress rehearsal: don't touch them
 until the others fall.
 
 ### 🔁 Behind on classes?
@@ -344,7 +345,7 @@ your save file. All three run in CI, and `main` requires them green.
 
 ## Also in this repo: ⚡ the quick quiz
 
-`quiz/quiz.py` — a zero-setup rapid-fire quiz across **all** course topics: 178 questions
+`quiz/quiz.py` — a zero-setup rapid-fire quiz across **all** course topics: 185 questions
 over Linux, Docker, Git, K8s, Helm, Ansible, Terraform, RabbitMQ, GitOps, the SkyWatch
 capstone and the DevOps foundations — broader than the missions. Perfect for a
 5-minute warm-up when a full mission is too much:
@@ -352,6 +353,7 @@ capstone and the DevOps foundations — broader than the missions. Perfect for a
 ```bash
 python quiz/quiz.py                 # 12 random questions
 python quiz/quiz.py --topic linux   # drill one topic
+python quiz/quiz.py --scenarios     # which strategy, and why? (class 14)
 ```
 
 Same repo on purpose (monorepo!): one clone gets you both games, and adding a course

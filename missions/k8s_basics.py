@@ -32,6 +32,13 @@ def _forget_listings(world):
         del world.flags[key]
 
 
+def _own_pods(world):
+    """The player's pods. An add-on's pods (`minikube addons enable ingress`) are
+    the cluster's own: they survive `delete -f .` and must not count as work —
+    the `addon` marker is set in engine._ingress_controller."""
+    return [p for p in world.k8s["pods"].values() if not p.get("addon")]
+
+
 def _listed(world, kind, all_ns=False):
     """Did the player list `kind` since the last change? `kubectl get pods` and
     `kubectl get deploy,pods,svc` are the same proof, but the engine keys its
@@ -531,7 +538,7 @@ MISSIONS = [
             {"desc": "Verify both apps landed: the deployments, then the pods they made", "xp": 10,
              "hint": "kubectl get deployments, then kubectl get pods — READY x/x is the column that matters.",
              "check": lambda w: (_listed(w, "deployments") and _listed(w, "pods")
-                                 and w.k8s and len(w.k8s["pods"]) >= 2)},
+                                 and w.k8s and len(_own_pods(w)) >= 2)},
             {"desc": "Check the services — which one is reachable from outside?", "xp": 15,
              "hint": "kubectl get services — compare the TYPE column: ClusterIP vs NodePort.",
              "check": lambda w: _listed(w, "services") and w.k8s and "frontend" in w.k8s["services"]},
@@ -545,7 +552,7 @@ MISSIONS = [
             {"desc": "Tear the whole stack down with one command — and prove the cluster is empty", "xp": 20,
              "hint": "kubectl delete -f . removes exactly what the folder created. Then list "
                      "deployments, pods and services again — 'No resources found' IS the deliverable.",
-             "check": lambda w: (w.k8s and not w.k8s["deployments"] and not w.k8s["pods"]
+             "check": lambda w: (w.k8s and not w.k8s["deployments"] and not _own_pods(w)
                                  and not w.k8s["services"] and _listed(w, "deployments")
                                  and _listed(w, "pods") and _listed(w, "services"))},
         ],

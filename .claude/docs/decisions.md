@@ -41,3 +41,36 @@ Reversals are struck through with the reason, never deleted.
   shell code is unchanged since the last green run. The simulation stays held to GNU.
   Open question for later: students on Ubuntu 26.04 will see uutils wording on their own
   machines — whether to teach both is undecided. Binds: `.github/workflows/selftest.yml`.
+
+## 2026-11-28 — Class 14 bonus and written questions
+
+- **The written questions become a scenario quiz, not a mission.** Seven `scenario: True`
+  questions in `quiz/quiz.py`, each a DIFFERENT situation needing the same reasoning as one
+  graded question (strategy + two reasons), with a `why` line printed after the answer.
+  Why: the repo is public and must not carry the graded answers; the existing MC format is
+  enough; distractors name the right strategy for the wrong reason, so the reasons are what
+  is tested; the correct option is never the longest, enforced by `quest.lint_quiz`
+  (proven: it caught 4 offenders on its first run). After review, every scenario was
+  rewritten to change the CONSTRAINT, not just the nouns (a first draft mapped 1:1 onto
+  the graded questions and listed exactly what they ask for, e.g. "three metrics").
+  Binds: `quiz.ask`/`main` (`why`, `--scenarios`), `quest.lint_quiz`, CLAUDE.md quiz section.
+- **Bonus option A (NGINX Ingress canary) is strat-04; option B (Argo Rollouts) is not
+  built.** Why: the engine already knew Ingress objects, and per-request weights / header
+  routing teach what the pod-ratio canary cannot. Argo would need a new CRD controller.
+- **`minikube addons` and `minikube ip` are engine-native; Ingress routing is
+  mission-local.** Why: `kubectl get ingress` in every k8s mission already told players to
+  run `minikube addons enable ingress`, so that command must answer truthfully everywhere;
+  only strat-04 routes requests (promote-only-when-2+-missions rule). The addon's
+  controller pods get allocated IPs: a fallback `_pod_ip` collided with an app pod's and
+  joined its Service. Binds: engine `do_minikube`/`_minikube_addons`/`_ingress_controller`,
+  `_t_objects` ingress row, `deploy_strategies._ingress_pick`.
+- **strat-04 starts with 3 stable pods and 1 canary pod, not 9 + 1.** Why: at weight 10 a
+  pod-ratio canary over these pods would be 25%, so the measured ~10% visibly ignores pod
+  counts; scaling the canary to 3 (a plain Service would say 50%) proves it again.
+- **Add-on pods carry an `addon` marker, and mission checks that count the player's pods
+  skip them.** Why: enabling ingress in k8s-01 left 3 pods that survive `delete -f .`, so
+  "tear it all down" could never tick and "both apps landed" ticked for nothing. Binds:
+  engine `_ingress_controller`, `k8s_basics._own_pods` (coupling commented at both).
+- **A canary Service with no endpoints falls back to the main backend, not 503.** Why:
+  that is ingress-nginx's balancer behaviour; scaling a canary to 0 must abort it, not
+  break the site. Not verified against a live cluster in this session.

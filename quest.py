@@ -276,7 +276,7 @@ CATCHUP_ROUTE = [
     ("rabbitmq", "Class 13 - RabbitMQ Messaging",
      "RabbitMQ Producer, Consumer & Queue System"),
     ("strategies", "Kubernetes Deployment Strategies",
-     "Deployment Strategies: rolling, ramped + probe, recreate, blue/green, canary"),
+     "Deployment Strategies: rolling, ramped + probe, recreate, blue/green, canary, the ingress-canary bonus — and `quiz --scenarios` for the written questions"),
     ("capstone", "SkyWatch Capstone",
      "the graduation project — build SkyWatch for real, then terraform destroy it"),
 ]
@@ -761,6 +761,10 @@ def lint_quiz(path=None):
         if "options" in q:
             if not isinstance(q.get("answer"), int) or not 0 <= q["answer"] < len(q["options"]):
                 problems.append(f"quiz: answer index out of range — {q['q'][:48]}")
+            elif q.get("scenario") and len(q["options"][q["answer"]]) >= max(
+                    len(o) for i, o in enumerate(q["options"]) if i != q["answer"]):
+                # the reasons are what a scenario tests; "pick the longest" must not pass it
+                problems.append(f"quiz: scenario's correct option is the longest — {q['q'][:48]}")
             continue
         if not q.get("accept"):
             problems.append(f"quiz: no options and no accept — {q['q'][:48]}")

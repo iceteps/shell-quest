@@ -10,21 +10,28 @@ world (which ReplicaSets hold pods, what a Service selects, what users got).
   strat-01  Task 1   rolling update — two ReplicaSets mid-roll, history, undo
   strat-02  Tasks 2+3  the broken v3 with and without a readiness probe; Recreate
   strat-03  Tasks 4+5  blue/green by selector flip; canary by pod ratio
+  strat-04  Bonus A    NGINX Ingress canary: a weight per request, then a header
 
 What lives HERE rather than in the engine is the assignment's "user": the curl
 pod whose loop is how you SEE a strategy. The engine answers every request from
 the current world (ready endpoints behind the Service selector, the app's real
 listen port), and this module only prints what the assignment's two shell
 loops would print and keeps a log of what users experienced for the objectives
-to read. Deliberately NOT simulated: ingress canaries and Argo Rollouts (the
-bonus), and a real shell inside the pod — the loops are recognised as typed.
+to read. strat-04 adds the bonus's router: requests from the player's machine
+to the node IP, answered by ingress-nginx's canary rules (`_ingress_pick`).
+Deliberately NOT simulated: Argo Rollouts (bonus option B), canary-by-cookie
+and canary-by-header-value, and a real shell inside the pod — the loops are
+recognised as typed.
 """
+import random
 import re
 import shlex
 from collections import Counter
 
-from engine import (_cluster_http, _endpoints_for, _k8s_tick, _mark_edited, _pod_ready,
-                    _resolve_in_cluster, _serve, _service_request, _svc_selector, c)
+from engine import (MINIKUBE_IP, _cluster_http, _endpoints_for, _k8s_tick, _mark_edited,
+                    _pod_ready, _resolve_in_cluster, _serve, _service_request, _svc_selector,
+                    _yaml_block, _yaml_scalar, c)
+from missions.linux_shell import collate
 from missions.gitops_ci import _cat, _sed
 
 # ----------------------------------------------------------------- the files --
@@ -109,6 +116,7 @@ def _has_probe(d):
 # The assignment's "user" is a curl pod running two shell loops. A scripted world
 # has no shell inside a pod, so the two loops are recognised as typed — and both
 # ask the engine's own Service machinery what a request would get right now.
+MAX_LOOP = 10000       # a `seq 1 100000000` counter is answered with a sample, not a hang
 WINDOW = 34            # requests per loop window: 34 x 0.3s ≈ two cluster ticks
 PER_TICK = 17
 ROW = 12
@@ -239,7 +247,10 @@ def _count(world, m, io):
     ns = _user_ns(world)
     if ns is None:
         return _no_user(world, io, host)
-    total = int(m.group(1))
+    total = min(int(m.group(1)), MAX_LOOP)
+    if total < int(m.group(1)):
+        io.print(c(f"(a sample of {MAX_LOOP} requests stands in for {m.group(1)} — the real loop "
+                   "would just take longer)", "dim"))
     got, fail = Counter(), 0
     mid = _rolling(world)
     for _ in range(total):
@@ -879,5 +890,421 @@ MISSIONS.append({
         COUNT,
         "kubectl delete deployment web-canary",
         COUNT,
+    ],
+})
+
+
+# ------------------------------------------------- bonus A: ingress canary --
+# The pod-ratio canary can only say "one pod in N". ingress-nginx sits in front
+# of two Services and decides per REQUEST: a weight is a dice roll on every
+# request, a header is a rule about who is asking. Requests here come from the
+# player's own machine to the node IP, with the site name in the Host header —
+# which is how one IP serves many sites.
+ING = "nginx.ingress.kubernetes.io/"
+
+NGINX_404 = ("<html>\n<head><title>404 Not Found</title></head>\n<body>\n"
+             "<center><h1>404 Not Found</h1></center>\n<hr><center>nginx</center>\n</body>\n</html>")
+NGINX_503 = ("<html>\n<head><title>503 Service Temporarily Unavailable</title></head>\n<body>\n"
+             "<center><h1>503 Service Temporarily Unavailable</h1></center>\n"
+             "<hr><center>nginx</center>\n</body>\n</html>")
+
+
+def _track_service(name, track):
+    return (SERVICE.replace("name: web", f"name: {name}")
+            .replace("    app: web", f"    app: web\n    track: {track}"))
+
+
+def _ingress(name, backend, annotations=()):
+    lines = ["apiVersion: networking.k8s.io/v1", "kind: Ingress", "metadata:", f"  name: {name}"]
+    if annotations:
+        lines.append("  annotations:")
+        lines += [f'    {ING}{key}: "{val}"' for key, val in annotations]
+    lines += ["spec:", "  ingressClassName: nginx", "  rules:", "  - host: web.local",
+              "    http:", "      paths:", "      - path: /", "        pathType: Prefix",
+              "        backend:", "          service:", f"            name: {backend}",
+              "            port:", "              number: 80"]
+    return "\n".join(lines) + "\n"
+
+
+BONUS_SERVICES = _track_service("web-stable", "stable") + "---\n" + _track_service("web-canary", "canary")
+MAIN_INGRESS = _ingress("web", "web-stable")
+CANARY_INGRESS = _ingress("web-canary", "web-canary", [("canary", "true"), ("canary-weight", "10")])
+STABLE_3 = deployment("web-stable", 3, "v1", strategy=("RollingUpdate", 1, 1),
+                      labels={"app": "web", "track": "stable"})
+
+
+def _ingresses(w):
+    """Every Ingress the controller watches: (name, annotations, host, backend Service)."""
+    out = []
+    for (kind, name, _ns), doc in sorted(w.k8s["spec"].items()):
+        if kind == "Ingress":
+            backend = _yaml_scalar(_yaml_block(doc.get("raw"), "service"), "name")
+            out.append((name, doc.get("annotations", {}), doc.get("host", "*"), backend))
+    return out
+
+
+def _canary_rule(w):
+    """The canary Ingress's rule for web.local: (backend, weight, header) or None."""
+    for _name, notes, host, backend in _ingresses(w):
+        if host == "web.local" and notes.get(ING + "canary") == "true":
+            weight = notes.get(ING + "canary-weight")
+            return (backend, int(weight) if (weight or "").isdigit() else None,
+                    (notes.get(ING + "canary-by-header") or "").lower() or None)
+    return None
+
+
+def _ingress_pick(w, host, headers):
+    """ingress-nginx's decision for one request: the Service, or None for a 404.
+    A canary only ever rides on a main Ingress for the same host; inside it the
+    header wins (`always` / `never`), and anything else falls through to the
+    weight — a fresh dice roll per request, whatever the pod counts are."""
+    main = next((b for _n, notes, h, b in _ingresses(w)
+                 if h in (host, "*") and notes.get(ING + "canary") != "true"), None)
+    if main is None:
+        return None
+    rule = _canary_rule(w) if host == "web.local" else None
+    if not rule:
+        return main
+    backend, weight, header = rule
+    if backend not in w.k8s["services"] or not _endpoints_for(w, w.k8s["services"][backend]):
+        return main             # ingress-nginx skips a canary with no endpoints
+    said = headers.get((header or "").lower())
+    if said == "always":
+        return backend
+    if said == "never" or not weight:
+        return main
+    w.flags["_ing"] = n = w.flags.get("_ing", 0) + 1
+    return backend if random.Random(f"canary|{n}").randrange(100) < weight else main
+
+
+def _ingress_get(w, host, headers):
+    """One request to the node IP on port 80: (body, version or None)."""
+    svc = _ingress_pick(w, host, headers)
+    if svc is None:
+        return NGINX_404, None
+    if svc not in w.k8s["services"]:
+        return NGINX_503, None
+    page, _why, _pod = _service_request(w, svc)
+    if page is None:
+        return NGINX_503, None
+    return page.strip(), page.strip()
+
+
+def _curl_parts(text):
+    """(target, headers) for one typed `curl`: the URL's host — `$(minikube ip)`
+    expanded the way the shell would — and its -H headers, names lowercased.
+    `--resolve web.local:80:IP` points a name at the node the way curl does."""
+    text = re.sub(r"\$\(\s*minikube\s+ip\s*\)|`\s*minikube\s+ip\s*`", MINIKUBE_IP, text)
+    try:
+        toks = shlex.split(text)[1:]
+    except ValueError:
+        toks = text.split()[1:]
+    headers, target, resolve, skip = {}, None, {}, None
+    for t in toks:
+        if skip in ("-H", "--header"):
+            name, _, val = t.partition(":")
+            headers[name.strip().lower()] = val.strip()
+        elif skip == "--resolve":
+            parts = t.split(":")
+            if len(parts) == 3:
+                resolve[parts[0]] = parts[2]
+        if skip:
+            skip = None
+        elif t.startswith("-H") and len(t) > 2 and ":" in t:     # -H"Host: web.local"
+            name, _, val = t[2:].partition(":")
+            headers[name.strip().lower()] = val.strip()
+        elif t in _CURL_VALUE_FLAGS or t == "--resolve" or re.fullmatch(rf"-[A-Za-z]*[{_CURL_VALUE_SHORT}]", t):
+            skip = t if not t.startswith("-") or t.startswith("--") else "-" + t[-1]
+        elif not t.startswith("-") and target is None:
+            target = t
+    url = re.sub(r"^\w+://", "", target or "")
+    name = re.split(r"[/:?]", url, maxsplit=1)[0]
+    headers.setdefault("host", name)
+    return resolve.get(name, name), headers, "-s" in toks or any(
+        re.fullmatch(r"-[A-Za-z]*s[A-Za-z]*", t) for t in toks)
+
+
+def _from_host(w, io, text, silent):
+    """A request from the player's machine: (body, version) — or None after
+    printing why it never left the laptop. Only the node IP leads anywhere."""
+    target, headers, _ = _curl_parts(text)
+    if not target:
+        io.print("curl: no URL specified!")
+        io.print("curl: try 'curl --help' or 'curl --manual' for more information")
+        return None
+    if target != MINIKUBE_IP:
+        if not silent:
+            io.print(f"curl: (6) Could not resolve host: {target or 'web.local'}")
+        return None
+    if "ingress" not in w.k8s["addons"]:
+        if not silent:
+            io.print(f"curl: (7) Failed to connect to {MINIKUBE_IP} port 80 after 0 ms: "
+                     "Couldn't connect to server")
+        return None
+    return _ingress_get(w, headers["host"], headers)
+
+
+def _ing_record(w, kind, text, got, fail):
+    _target, headers, _ = _curl_parts(text)
+    rule = _canary_rule(w)
+    w.flags.setdefault("ingress_log", []).append({
+        "kind": kind, "host": headers["host"], "n": sum(got.values()) + fail,
+        "versions": dict(got), "fail": fail,
+        "beta": headers.get((rule[2] or "").lower()) if rule else None,
+        "weight": rule[1] if rule else None, "header": rule[2] if rule else None,
+        "pods": {"stable": _ready(w, "web-stable"), "canary": _ready(w, "web-canary")}})
+
+
+def _miss_hint(w, io, text):
+    target, _headers, _ = _curl_parts(text)
+    if target and target != MINIKUBE_IP:
+        what = ("a name inside an Ingress rule, and nothing in DNS knows it" if "." in target
+                else "a cluster-DNS name, and your machine is outside the cluster")
+        io.print(c(f"(`{target}` is {what}. The way in from here is the node: put the site "
+                   "name in the Host header — curl -H \"Host: web.local\" http://$(minikube ip))",
+                   "dim"))
+    elif target and "ingress" not in w.k8s["addons"]:
+        io.print(c("(nothing listens on the node's port 80 until an Ingress CONTROLLER runs: "
+                   "minikube addons enable ingress)", "dim"))
+    w.flags["_noop"] = True
+
+
+def _ing_curl(world, m, io):
+    """`curl -H "Host: web.local" http://$(minikube ip)` — from the player's machine."""
+    text = m.group(0)
+    hit = _from_host(world, io, text, _curl_parts(text)[2])
+    if hit is None:
+        return _miss_hint(world, io, text)
+    body, version = hit
+    io.print(body)
+    if version is None and _curl_parts(text)[1]["host"] != "web.local":
+        io.print(c("(ingress-nginx picks a site by the Host header. A bare IP matches no rule, so "
+                   "the default backend answers 404 — add -H \"Host: web.local\".)", "dim"))
+    _ing_record(world, "curl", text, Counter({version: 1}) if version else Counter(),
+                int(version is None))
+    world.flags["_noop"] = True
+
+
+_ING_COUNT = (r"for\s+i\s+in\s+\$\(seq\s+1\s+(\d+)\);\s*do\s+(curl\s+.+?);\s*done"
+              r"\s*\|\s*sort\s*\|\s*uniq\s+-c")
+
+
+def _ing_count(world, m, io):
+    """The 100-request counter, pointed at the node: what `sort | uniq -c` makes
+    of every line the responses printed — so a 404 page counts its own lines."""
+    total, text = min(int(m.group(1)), MAX_LOOP), m.group(2)
+    if total < int(m.group(1)):
+        io.print(c(f"(a sample of {MAX_LOOP} requests stands in for {m.group(1)} — the real loop "
+                   "would just take longer)", "dim"))
+    lines, got, fail = Counter(), Counter(), 0
+    for _ in range(total):
+        hit = _from_host(world, io, text, True)
+        if hit is None:
+            return _miss_hint(world, io, text)
+        body, version = hit
+        lines.update(body.split("\n"))
+        if version:
+            got[version] += 1
+        else:
+            fail += 1
+    for line in sorted(lines, key=collate):
+        io.print(f"{lines[line]:>7} {line}")
+    rule = _canary_rule(world)
+    if rule and rule[1] and not fail:
+        stable, canary = _ready(world, "web-stable"), _ready(world, "web-canary")
+        if stable + canary:
+            io.print(c(f"(weight {rule[1]} is a dice roll per REQUEST. A plain Service over these "
+                       f"{stable} + {canary} pods would have sent about "
+                       f"{round(100 * canary / (stable + canary))}% to the canary.)", "dim"))
+    _ing_record(world, "count", text, got, fail)
+    world.flags["_noop"] = True
+
+
+def _annotate_ingress(world, m, io):
+    """`kubectl annotate ingress NAME key=value… [--overwrite]`, and `key-` to
+    remove one — the imperative way to move a canary weight."""
+    k = world.k8s
+    args = shlex.split(m.group(0))[2:]
+    pos, ns, overwrite, skip = [], k.get("ctx_ns") or "default", False, False
+    for i, a in enumerate(args):
+        if skip:
+            skip = False
+        elif a in ("-n", "--namespace"):
+            ns, skip = (args[i + 1] if i + 1 < len(args) else ns), True
+        elif a.startswith("--namespace="):
+            ns = a.split("=", 1)[1]
+        elif a in ("--overwrite", "--overwrite=true"):
+            overwrite = True
+        elif not a.startswith("-"):
+            pos.append(a)
+    kind, slash, name = (pos[0] if pos else "").partition("/")
+    pairs = pos[1:] if slash else pos[2:]
+    name = name if slash else (pos[1] if len(pos) > 1 else "")
+    doc = k["spec"].get(("Ingress", name, ns))
+    if doc is None:
+        io.print(f'Error from server (NotFound): ingresses.networking.k8s.io "{name}" not found')
+        world.flags["_noop"] = True
+        return
+    if not pairs:
+        io.print("error: at least one annotation update is required")
+        world.flags["_noop"] = True
+        return
+    notes = doc.setdefault("annotations", {})
+    for pair in pairs:
+        if pair.endswith("-") and "=" not in pair:
+            notes.pop(pair[:-1], None)
+            continue
+        key, _, val = pair.partition("=")
+        if key in notes and notes[key] != val and not overwrite:
+            io.print(f"error: --overwrite is false but found the following declared annotation(s): "
+                     f"'{key}' already has a value ({notes[key]})")
+            world.flags["_noop"] = True
+            return
+        notes[key] = val
+    io.print(f"ingress.networking.k8s.io/{name} annotated")
+
+
+INGRESS_HANDLERS = [
+    (r"kubectl\s+annotate\s+(?:ingress(?:es)?|ing)(?:/|\s+)\S+.*", _annotate_ingress),
+    (_ING_COUNT, _ing_count),
+    (r"curl\s+.+", _ing_curl),
+] + HANDLERS
+
+INGRESS_HELP = [
+    "   tools: kubectl · minikube · cat · sed -i 's/old/new/' file — YAML lives in bonus/",
+    "   requests come from YOUR machine to the node, with the site name in a header:",
+    "     curl -H \"Host: web.local\" http://$(minikube ip)",
+    "     for i in $(seq 1 100); do curl -s -H \"Host: web.local\" http://$(minikube ip); done | sort | uniq -c",
+    "   kubectl annotate ingress NAME key=value --overwrite moves an annotation without editing YAML",
+]
+
+
+def _ilog(w):
+    return w.flags.get("ingress_log", [])
+
+
+def _ing_ok(w, name, backend):
+    return any(n == name and b == backend and h == "web.local" for n, _a, h, b in _ingresses(w))
+
+
+def _split(weight, canary, n=100):
+    """A count at this weight, with this many canary pods Ready, both versions seen."""
+    return lambda e: (e["kind"] == "count" and e["n"] >= n and e["weight"] == weight
+                      and e["header"] is None and e["fail"] == 0
+                      and e["pods"] == {"stable": 3, "canary": canary}
+                      and set(e["versions"]) == {"v1", "v2"})
+
+
+ING_COUNT = 'for i in $(seq 1 100); do curl -s -H "Host: web.local" http://$(minikube ip); done | sort | uniq -c'
+BETA_COUNT = ('for i in $(seq 1 100); do curl -s -H "Host: web.local" -H "x-beta: always" '
+              'http://$(minikube ip); done | sort | uniq -c')
+
+MISSIONS.append({
+    "id": "strat-04",
+    "topic": "strategies",
+    "title": "Ingress Canary 🎯 — real percentages, then a header",
+    "vault_note": "Kubernetes Deployment Strategies",
+    "brief": ("Home assignment, Bonus option A. Task 5's canary could only say \"one pod in N\": a\n"
+              "Service spreads requests over pods, so the split IS the pod count. An Ingress\n"
+              "controller sits in front of the Services and decides per REQUEST instead.\n\n"
+              "Turn on minikube's ingress add-on, give web-stable (three v1 pods) and web-canary\n"
+              "(one v2 pod) a Service each, route the site web.local to stable, then add a second\n"
+              "Ingress for the same host marked as a canary with a weight of 10. Measure it from\n"
+              "your machine, scale the canary and measure again, then swap the weight for a header\n"
+              "rule and show that only the requests that ask for the beta get it.\n"
+              "Both Deployments are already running in namespace strategies. Files: bonus/."),
+    "world": {
+        "k8s": {"started": True, "namespaces": ["strategies"], "ctx_ns": "strategies",
+                "manifests": [STABLE_3, CANARY]},
+        "files": {"bonus/services.yaml": BONUS_SERVICES, "bonus/ingress.yaml": MAIN_INGRESS,
+                  "bonus/canary-ingress.yaml": CANARY_INGRESS},
+        "flags": {"k8s_stepwise": True},
+    },
+    "handlers": INGRESS_HANDLERS,
+    "help_lines": INGRESS_HELP,
+    "objectives": [
+        {"desc": "Enable minikube's ingress add-on, so an Ingress has a controller to obey it", "xp": 10,
+         "hint": "minikube addons enable ingress, then kubectl get pods -n ingress-nginx",
+         "check": lambda w: "ingress" in w.k8s["addons"]},
+        {"desc": "Give web-stable and web-canary a Service each, and see their endpoints", "xp": 10,
+         "hint": "cat bonus/services.yaml (each selects one track), kubectl apply -f "
+                 "bonus/services.yaml, then kubectl get endpoints",
+         "check": lambda w: (all(s in w.k8s["services"] for s in ("web-stable", "web-canary"))
+                             and len(_endpoints_for(w, w.k8s["services"]["web-stable"])) == 3
+                             and len(_endpoints_for(w, w.k8s["services"]["web-canary"])) == 1)},
+        {"desc": "Route web.local to web-stable; curl the node bare (404), then with the Host header (v1)",
+         "xp": 15,
+         "hint": "kubectl apply -f bonus/ingress.yaml, kubectl get ingress (ADDRESS is the node), "
+                 "curl http://$(minikube ip), then curl -H \"Host: web.local\" http://$(minikube ip)",
+         "check": lambda w: (_ing_ok(w, "web", "web-stable")
+                             and any(e["host"] != "web.local" and e["fail"] for e in _ilog(w))
+                             and any(e["host"] == "web.local" and e["versions"] == {"v1": e["n"]}
+                                     and e["n"] for e in _ilog(w)))},
+        {"desc": "Add the canary Ingress for the same host: canary \"true\", canary-weight \"10\"",
+         "xp": 15,
+         "hint": "cat bonus/canary-ingress.yaml (two annotations, backend web-canary), then "
+                 "kubectl apply -f bonus/canary-ingress.yaml",
+         "check": lambda w: (_ing_ok(w, "web-canary", "web-canary")
+                             and (_canary_rule(w) or ())[:2] == ("web-canary", 10))},
+        {"desc": "Measure the split at weight 10 with ONE canary pod — twice", "xp": 20,
+         "hint": "for i in $(seq 1 100); do curl -s -H \"Host: web.local\" http://$(minikube ip); "
+                 "done | sort | uniq -c — run it twice and compare with Task 5's 1-in-N.",
+         "check": lambda w: len([e for e in _ilog(w) if _split(10, 1)(e)]) >= 2},
+        {"desc": "Scale the canary to three pods and measure again: the split does not follow", "xp": 15,
+         "hint": "kubectl scale deployment web-canary --replicas=3, kubectl rollout status "
+                 "deployment/web-canary, then the counter. A plain Service would now say 50%.",
+         "check": lambda w: any(_split(10, 3)(e) for e in _ilog(w))},
+        {"desc": "Replace the weight with canary-by-header: \"x-beta\" and apply it", "xp": 15,
+         "hint": "sed -i 's/canary-weight: \"10\"/canary-by-header: \"x-beta\"/' "
+                 "bonus/canary-ingress.yaml, then kubectl apply -f bonus/canary-ingress.yaml",
+         "check": lambda w: (_canary_rule(w) or (None, None, None))[1:] == (None, "x-beta")},
+        {"desc": "Prove it: x-beta: always gets only v2, everyone else only v1", "xp": 20,
+         "hint": "The counter with -H \"x-beta: always\" added, then the counter without it.",
+         "check": lambda w: (any(e["kind"] == "count" and e["header"] == "x-beta" and e["beta"] == "always"
+                                 and e["n"] >= 20 and e["versions"] == {"v2": e["n"]} for e in _ilog(w))
+                             and any(e["kind"] == "count" and e["header"] == "x-beta"
+                                     and e["beta"] != "always" and e["n"] >= 20
+                                     and e["versions"] == {"v1": e["n"]} for e in _ilog(w)))},
+    ],
+    "teach": [
+        "An Ingress is only a routing rule; the controller is the program that obeys it. Without "
+        "one the object exists and nothing routes — which is why ADDRESS stays empty.",
+        "The Ingress routes to Services, never to pods. Each track gets its own Service, so the "
+        "router can choose between them by name.",
+        "One IP, many sites: the controller picks the rule by the Host header. A bare IP matches "
+        "no host and gets the default backend's 404 — the same reason a browser needs DNS.",
+        "A canary Ingress is a second rule for the SAME host. ingress-nginx merges it into the "
+        "main one, so it only ever works next to a normal Ingress.",
+        "The weight is a dice roll on every request, so one canary pod gets about 10% — no "
+        "replica arithmetic. 100 requests still wobble: it is a sample, not a schedule.",
+        "Traffic share and capacity are now separate knobs: more canary pods add capacity, not "
+        "traffic. With a pod-ratio canary you cannot change one without the other.",
+        "A header rule says WHO gets v2 instead of HOW MANY: `always` forces the canary, `never` "
+        "forbids it, and any other value falls through to the weight.",
+        "Choosing users by an attribute is the routing behind A/B testing: the same people keep "
+        "the same version for as long as the experiment runs, so their behaviour can be "
+        "compared — something a random per-request weight can never give you.",
+    ],
+    "solution": [
+        "minikube addons enable ingress",
+        "kubectl get pods -n ingress-nginx",
+        "cat bonus/services.yaml",
+        "kubectl apply -f bonus/services.yaml",
+        "kubectl get endpoints",
+        "cat bonus/ingress.yaml",
+        "kubectl apply -f bonus/ingress.yaml",
+        "kubectl get ingress",
+        "curl http://$(minikube ip)",
+        'curl -H "Host: web.local" http://$(minikube ip)',
+        "cat bonus/canary-ingress.yaml",
+        "kubectl apply -f bonus/canary-ingress.yaml",
+        ING_COUNT, ING_COUNT,
+        "kubectl scale deployment web-canary --replicas=3",
+        "kubectl rollout status deployment/web-canary",
+        ING_COUNT,
+        "sed -i 's/canary-weight: \"10\"/canary-by-header: \"x-beta\"/' bonus/canary-ingress.yaml",
+        "kubectl apply -f bonus/canary-ingress.yaml",
+        BETA_COUNT,
+        ING_COUNT,
     ],
 })

@@ -1044,6 +1044,7 @@ class World:
                 "pods": {n: dict(p) for n, p in k.get("pods", {}).items()},
                 "services": {n: dict(s) for n, s in k.get("services", {}).items()},
                 "ctx_ns": k.get("ctx_ns"),      # `kubectl config set-context --current --namespace`
+                "addons": set(k.get("addons", [])),   # `minikube addons enable …`
                 "clock": 0,                     # stepwise worlds: one tick per command
                 # objects: plain kinds -> {(name, ns), ...}
                 "objects": {kind: set(map(tuple, v)) for kind, v in k.get("objects", {}).items()},
@@ -4273,7 +4274,11 @@ def _t_objects(world, io, kind, ns, all_ns, only=None, prefix=""):
                          "RWO" if "ReadWriteOnce" in s.get("accessModes", ["ReadWriteOnce"]) else "RWX",
                          "standard", "42s"])
         elif kind == "ingress":
-            rows.append([prefix + n, "<none>", s.get("host", "*"), "", "80", "42s"])
+            # The CLASS and ADDRESS columns are the controller's to fill: minikube's
+            # addon makes nginx the default IngressClass and publishes the node IP.
+            live = "ingress" in world.k8s["addons"]
+            cls = _yaml_scalar(s.get("raw"), "ingressClassName") or ("nginx" if live else "<none>")
+            rows.append([prefix + n, cls, s.get("host", "*"), MINIKUBE_IP if live else "", "80", "42s"])
         elif kind == "statefulset":
             reps = s.get("replicas", 1)
             rows.append([prefix + n, f"0/{reps}", "42s"])
@@ -4299,7 +4304,7 @@ def _t_objects(world, io, kind, ns, all_ns, only=None, prefix=""):
         head = ["NAMESPACE"] + head
     _table(io, head, rows)
     world.flags[f"get_{kind}"] = True
-    if kind == "ingress":
+    if kind == "ingress" and "ingress" not in world.k8s["addons"]:
         io.print(c("(ADDRESS is empty because no Ingress CONTROLLER is installed — the object "
                    "exists, nothing routes. `minikube addons enable ingress` is the real fix.)", "dim"))
     if pretty in K8S_UNSIMULATED:
@@ -4953,7 +4958,8 @@ def _describe_object(world, io, kind, name, ns):
     if not cluster:
         io.print(f"Namespace:    {hit[1]}")
     io.print(f"Labels:       {doc.get('labels') or '<none>'}")
-    io.print(f"Annotations:  {doc.get('annotations') or '<none>'}")
+    notes = [f"{key}: {val}" for key, val in sorted((doc.get("annotations") or {}).items())]
+    io.print("Annotations:  " + ("\n              ".join(notes) or "<none>"))
     data, body = doc.get("data"), doc.get("raw")
     if data is not None:
         io.print("\nData\n====")
@@ -5902,13 +5908,111 @@ def do_minikube(world, args, io):
         io.print("|-----------|" + "-" * 12 + "|" + "-" * 13 + "|" + "-" * 27 + "|")
         io.print(f"| NAMESPACE |    NAME    | TARGET PORT |            URL            |")
         io.print("|-----------|" + "-" * 12 + "|" + "-" * 13 + "|" + "-" * 27 + "|")
-        io.print(f"| {svc['ns']:<9} | {name:<10} | {svc['port']:<11} | http://192.168.49.2:{node_port} |")
+        io.print(f"| {svc['ns']:<9} | {name:<10} | {svc['port']:<11} | http://{MINIKUBE_IP}:{node_port} |")
         io.print("|-----------|" + "-" * 12 + "|" + "-" * 13 + "|" + "-" * 27 + "|")
         io.print(f"🎉  Opening service {svc['ns']}/{name} in default browser...")
         io.print(c("    (a page with the running app opens — screenshot-worthy!)", "dim"))
         world.flags[f"minikube_service_{name}"] = True
+    elif sub == "ip":
+        if not k["started"]:
+            io.print("❌  Exiting due to MK_NOT_RUNNING: minikube is not running")
+            world.flags["_noop"] = True
+            return
+        io.print(MINIKUBE_IP)
+        world.flags["_noop"] = True
+    elif sub == "addons":
+        _minikube_addons(world, args[1:], io)
     else:
-        io.print("minikube: try start / stop / version / dashboard / service <name>")
+        io.print("minikube: try start / stop / version / ip / addons / dashboard / service <name>")
+
+
+MINIKUBE_IP = "192.168.49.2"
+MINIKUBE_ADDONS = {             # name -> the images `enable` prints, in minikube v1.33's words
+    "ingress": ["registry.k8s.io/ingress-nginx/controller:v1.10.1",
+                "registry.k8s.io/ingress-nginx/kube-webhook-certgen:v1.4.1",
+                "registry.k8s.io/ingress-nginx/kube-webhook-certgen:v1.4.1"],
+    "metrics-server": ["registry.k8s.io/metrics-server/metrics-server:v0.7.1"],
+    "dashboard": ["docker.io/kubernetesui/dashboard:v2.7.0",
+                  "docker.io/kubernetesui/metrics-scraper:v1.0.8"],
+    "ingress-dns": ["gcr.io/k8s-minikube/minikube-ingress-dns:0.0.2"],
+    "default-storageclass": [], "storage-provisioner": [],
+}
+
+
+def _minikube_addons(world, args, io):
+    """`minikube addons list | enable NAME | disable NAME`. Enabling `ingress`
+    is what gives an Ingress object a controller: the ingress-nginx pods start,
+    `kubectl get ingress` fills in CLASS and ADDRESS, and the node IP answers on
+    port 80. The routing itself lives with the one mission that uses it."""
+    k = world.k8s
+    if not k["started"]:
+        io.print("❌  Exiting due to MK_NOT_RUNNING: minikube is not running")
+        world.flags["_noop"] = True
+        return
+    on = k["addons"] | {"default-storageclass", "storage-provisioner"}
+    verb, name = (args + ["", ""])[:2]
+    if verb == "list":
+        io.print("|-----------------------|----------|------------|")
+        io.print("|      ADDON NAME       | PROFILE  |   STATUS   |")
+        io.print("|-----------------------|----------|------------|")
+        for addon in sorted(MINIKUBE_ADDONS):
+            state = "enabled" if addon in on else "disabled"
+            io.print(f"| {addon:<21} | minikube | {state:<10} |")
+        io.print("|-----------------------|----------|------------|")
+        world.flags["_noop"] = True
+    elif verb in ("enable", "disable") and name:
+        if name not in MINIKUBE_ADDONS:
+            io.print(f"❌  Exiting due to MK_ADDON_ENABLE: run callbacks: addon {name} does not exist")
+            io.print(c("(`minikube addons list` shows the names it knows)", "dim"))
+            world.flags["_noop"] = True
+        elif verb == "enable" and name in on:
+            io.print(f"🌟  The '{name}' addon is enabled")
+            io.print(c("(it already was — enabling twice changes nothing)", "dim"))
+            world.flags["_noop"] = True
+        elif verb == "enable":
+            if name == "ingress":
+                io.print("💡  ingress is an addon maintained by Kubernetes. For any concerns "
+                         "contact minikube on GitHub.")
+            for image in MINIKUBE_ADDONS[name]:
+                io.print(f"    ▪ Using image {image}")
+            if name == "ingress":
+                io.print("🔎  Verifying ingress addon...")
+                _ingress_controller(world, True)
+            io.print(f"🌟  The '{name}' addon is enabled")
+            k["addons"].add(name)
+        else:
+            if name not in k["addons"]:
+                world.flags["_noop"] = True       # disabling what was never on changes nothing
+            if name == "ingress":
+                _ingress_controller(world, False)
+            k["addons"].discard(name)
+            io.print(f"🌑  \"The '{name}' addon is disabled\"")
+    else:
+        io.print("Usage: minikube addons [list | enable ADDON_NAME | disable ADDON_NAME]")
+        world.flags["_noop"] = True
+
+
+def _ingress_controller(world, up):
+    """The pods the ingress addon runs, in the namespace it creates. Each gets a
+    real address: a fallback IP can collide with an app pod's and join its Service.
+    `addon` marks them as the cluster's, not the player's — a mission check that
+    counts the player's pods must skip them (k8s-01 does)."""
+    k = world.k8s
+    ns = "ingress-nginx"
+    pods = {"ingress-nginx-admission-create-x7k2p": "Completed",
+            "ingress-nginx-admission-patch-q9w4d": "Completed",
+            "ingress-nginx-controller-768f948f8f-x2vqk": "Running"}
+    if not up:
+        for p in pods:
+            k["pods"].pop(p, None)
+        k["namespaces"].discard(ns)
+        return
+    k["namespaces"].add(ns)
+    for p, status in pods.items():
+        k["pods"][p] = {"ns": ns, "deploy": None, "image": MINIKUBE_ADDONS["ingress"][0 if status == "Running" else 1],
+                        "restarts": 0, "status": status, "ready": status == "Running",
+                        "labels": {"app.kubernetes.io/name": "ingress-nginx"}, "ip": _alloc_ip(world),
+                        "port": None, "listen": None, "born": k.get("clock", 0), "addon": "ingress"}
 
 
 # ----------------------------------------------------------- docker compose --

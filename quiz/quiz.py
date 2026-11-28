@@ -13,6 +13,7 @@ Run:
                                   # ansible/terraform/rabbitmq/gitops/aws/
                                   # monitoring/strategies/capstone/foundations)
     python quiz.py -n 20          # choose how many questions
+    python quiz.py --scenarios    # only the "which strategy, and why?" scenarios
 """
 import argparse
 import os
@@ -41,7 +42,9 @@ def c(text, color):
 
 
 # Each question: topic, q, either "options"+"answer"(index) for multiple choice,
-# or "accept" (list of accepted substrings, lowercased) for free-text.
+# or "accept" (list of accepted substrings, lowercased) for free-text. Optional:
+# "why" (the reasoning, printed after the answer either way) and "scenario"
+# (a situation to reason about — `--scenarios` plays only those).
 QUESTIONS = [
     # ---------------- Linux (class 1 — mirrors the real graded assignment) ----------------
     {"topic": "linux", "q": "chmod 600 on a file means:",
@@ -557,6 +560,63 @@ QUESTIONS = [
      "options": ["The same users as v1", "A mirrored copy of live traffic whose responses are discarded — real load, zero user impact",
                  "Only health checks", "Nothing"], "answer": 1},
 
+    # ---------------- Strategy scenarios (class 14's written questions) ----------------
+    # The assignment's written questions ask: name the strategy, give two reasons.
+    # These rehearse that REASONING on situations with other constraints, never the
+    # graded questions with the nouns swapped — the game is public, so it must not
+    # carry answers that paste into a report. A distractor often names the right
+    # strategy for the wrong reason: the reasons are what is tested. Lint keeps the
+    # correct option from being the longest (quest.lint_quiz).
+    {"topic": "strategies", "scenario": True,
+     "q": "Scenario: a warehouse's label printer is driven by one service that holds an exclusive lock on the print queue — two copies at once print every label twice. The warehouse runs 24/7, but the line pauses for 10 minutes at every shift change. Which strategy, and why?",
+     "options": ["Rolling update with maxUnavailable: 0 — the line never stops printing, and a readiness probe holds back any new pod that cannot open the queue",
+                 "Recreate, at a shift change — two copies must never overlap, and the pause is a window where the gap costs nothing",
+                 "Recreate, any time of day — it is the fastest strategy there is, and the gap is too short for anyone on the warehouse floor to notice",
+                 "Blue/green — the flip is a single selector change, so the two versions overlap for under a second and the lock never sees both"], "answer": 1,
+     "why": "Recreate is for versions that must never run together (a lock, a format, a single writer). Its price is a gap, so you put the gap where it costs nothing."},
+    {"topic": "strategies", "scenario": True,
+     "q": "Scenario: a ride-sharing app ships a new surge-pricing engine. A wrong price is legal trouble in one city only, and the team wants the first real riders on it to be few. Rolling update or canary?",
+     "options": ["Rolling update — it already replaces pods a few at a time, so at first only a few riders reach the new engine",
+                 "Rolling update with maxSurge: 1 — the one extra surge pod is the canary, so it is the same thing as a canary with less setup",
+                 "Canary — the share on the new engine is chosen and held while you look, and it moves only when someone promotes it",
+                 "Canary — it needs fewer servers than a rolling update, which keeps the pricing cluster cheap during the release"], "answer": 2,
+     "why": "A rolling update's exposure grows on its own schedule until it reaches everyone. A canary holds a chosen share until a person (or a metric gate) decides, which is the point when a bad version is costly."},
+    {"topic": "strategies", "scenario": True,
+     "q": "Scenario: a ticketing API must be able to go back to the old version in seconds on release night, but the budget covers a second full copy for a few hours only. Which plan?",
+     "options": ["Rolling update — `rollout undo` brings the previous ReplicaSet back in one command, and it never needs a second copy of anything",
+                 "Blue/green, kept short — run green beside blue for release night, flip, then delete blue once green holds",
+                 "Canary at 50% — half the traffic is still on the old version the whole time, so going back takes seconds and costs only half the extra servers",
+                 "Blue/green, kept forever — two full copies are the only way to keep a rollback that fast, so the budget has to grow to match"], "answer": 1,
+     "why": "Blue/green's instant rollback exists only while the old colour still runs. You pay for that overlap, so you keep it as long as you need the safety net and then delete the old colour."},
+    {"topic": "strategies", "scenario": True,
+     "q": "Scenario: a mail service rewrote the component that SENDS email, and wants to watch it under real traffic before it is trusted. Why is a plain shadow deployment dangerous here?",
+     "options": ["It is not dangerous: shadow traffic is thrown away, so the new component can do nothing that anyone would ever notice",
+                 "Shadowing only works for read-only services; a mail sender has no incoming traffic worth mirroring, so the shadow copy would learn nothing at all",
+                 "A shadow copy handles every mirrored request for real, so each email would go out twice unless its sending is stubbed out",
+                 "The mirrored traffic is only a sample, so the shadow never sees real load and the test proves nothing about production"], "answer": 2,
+     "why": "Shadowing discards the RESPONSE, not the side effects. Anything the shadow writes, charges or sends happens for real, so those paths must be switched off or faked."},
+    {"topic": "strategies", "scenario": True,
+     "q": "Scenario: an online course site has two lesson-page designs and wants to know which one gets more students to finish a lesson. A teammate sets the canary weight to 50%. What is wrong with that?",
+     "options": ["Nothing — 50% gives each design the same number of requests, which is all a fair comparison needs",
+                 "The weight must be 10%, because more than that turns a canary into a blue/green deployment",
+                 "A weight is rolled per request, so one student flips between designs from page to page — pin each student to one design with a cookie or user-group rule",
+                 "Canaries cannot serve two versions under one host name at the same time, so the second design needs its own cluster and its own domain for a fair comparison"], "answer": 2,
+     "why": "Comparing behaviour needs each person to stay on one variant for the whole experiment, so you route by who they are. A random per-request weight cannot do that."},
+    {"topic": "strategies", "scenario": True,
+     "q": "Scenario: a teammate says \"we set maxUnavailable: 0, so a bad release can never cause an outage — readiness probes are redundant.\" Are they right?",
+     "options": ["Yes — maxUnavailable: 0 keeps every old pod serving until the whole rollout has ended, so a broken new pod is never the only one left answering",
+                 "No — with no probe a pod is Ready once its process starts, so the rollout still swaps healthy pods for ones that may answer nothing",
+                 "No — but only for Recreate: it stops every old pod first, so without a probe nothing tells you when the new ones are actually up",
+                 "Yes, as long as maxSurge is above 0 — the surge pods are extra capacity, so the old pods keep serving while the new ones warm up"], "answer": 1,
+     "why": "maxSurge and maxUnavailable count Ready pods, and with no probe Ready means only that the process started. The rollout is only as safe as the check that defines Ready."},
+    {"topic": "strategies", "scenario": True,
+     "q": "Scenario: product wants exactly 2% of traffic on the new version, and employees (cookie staff=1) always on it — with two Deployments behind one plain Service. Why can't the Service do it, and what can?",
+     "options": ["It can: annotate the canary Deployment with a weight of 2, and add a second selector on the Service for the staff=1 cookie",
+                 "Run a third Deployment just for employees and scale the canary to exactly 2% of the pods — the one Service then sends each group of users to the Deployment it belongs to",
+                 "A Service never reads a cookie and splits only by pod ratio (2% = 49 stable pods to 1 canary); a router in front can do both",
+                 "Switch the Service to NodePort: traffic then enters through the node, which reads the cookie and can apply a 2% weight"], "answer": 2,
+     "why": "A Service balances connections over pods. Precise weights or choosing users needs a request-aware router: an ingress controller, a service mesh, a delivery tool."},
+
     # ---------------- CI best practices (class 7) ----------------
     {"topic": "gitops", "q": "Why should a CI pipeline NOT run `kubectl apply` against the cluster?",
      "options": ["kubectl can't run on GitHub runners", "CI would need cluster credentials, and the cluster could drift from Git — CI builds and updates Git, a GitOps tool like ArgoCD deploys",
@@ -737,12 +797,14 @@ def main():
     ap.add_argument("--all", action="store_true", help="use every question")
     ap.add_argument("-n", type=int, default=12, help="number of questions (default 12)")
     ap.add_argument("--topic", type=str, help="filter to one topic")
+    ap.add_argument("--scenarios", action="store_true",
+                    help="only the scenario questions: which strategy, and why")
     args = ap.parse_args()
 
-    pool = QUESTIONS
+    pool = [q for q in QUESTIONS if q.get("scenario")] if args.scenarios else QUESTIONS
     if args.topic:
         t = args.topic.lower()
-        pool = [q for q in QUESTIONS if q["topic"] == t]
+        pool = [q for q in pool if q["topic"] == t]
         if not pool:
             print(c(f"No questions for topic '{args.topic}'. Topics: " + ", ".join(TOPIC_NAMES), "red"))
             sys.exit(1)
@@ -775,6 +837,8 @@ def main():
                 print(c("  ❌ Nope — correct: ", "red") + c(q["options"][q["answer"]], "bold"))
             else:
                 print(c("  ❌ Nope — accepted: ", "red") + c(q["accept"][0], "bold"))
+        if q.get("why"):
+            print(c("  " + q["why"], "dim"))
 
     total = len(pool)
     pct = round(100 * score / total) if total else 0
