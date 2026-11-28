@@ -35,3 +35,9 @@ Reversals are struck through with the reason, never deleted.
 - **Lesson 15 (video only) adds no mission.** Sampled frames show the SkyWatch capstone
   review, already covered by skywatch-01/02. Its local K3d variant is noted as a possible
   future mission, not built.
+- **CI runs on `ubuntu-24.04`, not `ubuntu-latest`.** Why: `ubuntu-latest` became
+  26.04 (2026-11), which replaces GNU coreutils with uutils; 10 shell-vs-bash cases then
+  diverge on error wording only (`chmod 999`, `cut -d:` with no list, …) although the
+  shell code is unchanged since the last green run. The simulation stays held to GNU.
+  Open question for later: students on Ubuntu 26.04 will see uutils wording on their own
+  machines — whether to teach both is undecided. Binds: `.github/workflows/selftest.yml`.
